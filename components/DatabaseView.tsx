@@ -2,8 +2,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { ReportData, PendingTicket } from '../types';
 import { Database, Download, Copy, Check, Table, Upload, FileJson, FileSpreadsheet, AlertCircle, CheckCircle, ArrowRight, Eye, Settings2, RefreshCw, ChevronDown, ChevronRight, List, Users, Clock, Briefcase, AlertTriangle, Trash2, CheckSquare, Square, Play, Terminal, Search, Filter, FileText, X, Bot, MessageSquare, Send, Loader2, Sparkles, ShieldCheck, ShieldAlert, Wrench, History, Columns, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
-import { readExcelFile, guessColumnMapping, mapExcelDataToReports, generateSqlScript, generateJsonBackup, generateCSV } from '../services/Data';
-import { getSampleCSV } from '../services/mockData';
+import { readExcelFile, guessColumnMapping, mapExcelDataToReports, generateSqlScript, generateJsonBackup, generateCSV, getSampleCSV } from '../services/Data';
 import { askDatabaseManager, validateDataMerge } from '../services/geminiService';
 
 interface DatabaseViewProps {

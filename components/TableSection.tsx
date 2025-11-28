@@ -135,13 +135,13 @@ const TableSection = <T extends { id: string }>({
                     text-black dark:text-gray-100 
                     
                     ${isPrintPreview 
-                        ? 'px-1 py-0.5 text-[10px] align-middle bg-white leading-tight border-black' 
+                        ? 'px-1 py-1 text-[9px] align-middle bg-white leading-tight border-black border-b' 
                         : 'px-2 py-2 text-xs'
                     }
 
                     print:border-black print:text-black 
-                    print:px-1 print:py-0.5
-                    print:text-[10px] print:font-bold print:align-middle 
+                    print:px-1 print:py-1
+                    print:text-[9px] print:font-bold print:align-middle 
                     print:bg-white print:leading-tight
                     
                     ${col.align ? `text-${col.align}` : 'text-center'}

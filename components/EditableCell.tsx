@@ -158,7 +158,7 @@ const EditableCell: React.FC<EditableCellProps> = ({
     : displayOptions;
 
   return (
-    <td className={`border border-black dark:border-neutral-600 p-0 m-0 min-w-[50px] relative ${className} align-top print:border-black group/cell transition-colors duration-200 print:text-[10px]`}>
+    <td className={`border border-black dark:border-neutral-600 p-0 m-0 min-w-[50px] relative ${className} align-top print:border-black group/cell transition-colors duration-200 print:text-[9px]`}>
       
       {/* Edit Mode */}
       <div className={`relative ${isPrintPreview || isReadOnly ? 'hidden' : 'block'} h-full w-full`}>
@@ -257,7 +257,7 @@ const EditableCell: React.FC<EditableCellProps> = ({
       
       {/* Read Only / Print Mode */}
       <div 
-        className={`w-full h-full min-h-[24px] print:min-h-0 ${isPrintPreview ? 'px-1 py-0.5 text-[10px] leading-tight' : 'px-2 py-2 text-xs md:text-sm leading-snug'} print:px-1 print:py-0.5 print:text-[10px] print:leading-tight font-medium whitespace-pre-wrap break-words ${isPrintPreview || isReadOnly ? 'block' : 'hidden print:block'} ${isStatus ? 'flex items-center justify-center' : ''}`}
+        className={`w-full h-full min-h-[24px] print:min-h-0 ${isPrintPreview ? 'px-1 py-1 text-[9px] leading-tight' : 'px-2 py-2 text-xs md:text-sm leading-snug'} print:px-1 print:py-1 print:text-[9px] print:leading-tight font-medium whitespace-pre-wrap break-words ${isPrintPreview || isReadOnly ? 'block' : 'hidden print:block'} ${isStatus ? 'flex items-center justify-center' : ''}`}
         style={{ textAlign: 'inherit' }}
       >
         {isStatus && value ? (

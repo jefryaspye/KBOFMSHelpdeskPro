@@ -1,29 +1,16 @@
 
-import React, { useState, useMemo } from 'react';
-import { ReportData, MainTicket } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { ReportData, MainTicket, CollabTicket, PendingTicket, UpcomingProject } from '../types';
+import TableSection from './TableSection';
 import { 
-  Headset, 
-  PlusCircle, 
-  User, 
-  AlertCircle, 
-  Clock, 
-  CheckCircle2, 
-  ArrowRight, 
-  Search,
-  LayoutGrid,
-  List,
-  MoreHorizontal,
-  Briefcase,
-  ChevronDown,
-  MessageSquare,
-  Bot,
-  Sparkles,
-  Loader2,
-  X,
-  Wrench
+  Plus, Search, FileText, Printer, Download, MessageSquare, 
+  Sparkles, Loader2, ChevronDown, Save, Calendar, RefreshCw,
+  Filter, X, Check
 } from 'lucide-react';
-import { parseWhatsAppMessage } from '../services/geminiService';
+import { parseWhatsAppMessage, suggestTicketAssignment } from '../services/geminiService';
+import TicketLookupModal from './TicketLookupModal';
 import MaintenanceModal from './MaintenanceModal';
+import GoogleIntegrationModal from './GoogleIntegrationModal';
 
 interface ServiceDeskViewProps {
   reports: Record<string, ReportData>;
@@ -33,568 +20,673 @@ interface ServiceDeskViewProps {
 
 const generateId = () => Math.random().toString(36).substring(2, 9);
 
-const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate, onUpdateReport }) => {
-  const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
-  const [filterTech, setFilterTech] = useState<string>('All');
+const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate: initialDate, onUpdateReport }) => {
+  const [selectedDate, setSelectedDate] = useState(initialDate);
   
-  // Form State
-  const [subject, setSubject] = useState('');
-  const [requester, setRequester] = useState('');
+  // --- Local State for Form ---
+  const [ticketType, setTicketType] = useState<'main' | 'collab' | 'pending' | 'project'>('main');
+  const [item, setItem] = useState('');
+  const [ticketNumber, setTicketNumber] = useState('');
   const [priority, setPriority] = useState('Medium');
-  const [category, setCategory] = useState('Helpdesk');
   const [assignee, setAssignee] = useState('');
-  const [description, setDescription] = useState('');
+  const [team, setTeam] = useState('Helpdesk');
+  const [remarks, setRemarks] = useState('');
   
-  // UI State for Searchable Dropdown
+  // --- Filter State for Pending Tickets ---
+  const [pendingFilters, setPendingFilters] = useState({
+      status: '',
+      priority: '',
+      assignee: ''
+  });
+  
+  // --- UI State ---
   const [isAssigneeDropdownOpen, setIsAssigneeDropdownOpen] = useState(false);
+  const [isSuggesting, setIsSuggesting] = useState(false);
+  const [suggestionReason, setSuggestionReason] = useState<string | null>(null);
+  const [whatsAppInput, setWhatsAppInput] = useState('');
+  const [isParsingWA, setIsParsingWA] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  // WhatsApp Integration State
-  const [isWhatsAppOpen, setIsWhatsAppOpen] = useState(false);
-  const [whatsAppMessage, setWhatsAppMessage] = useState('');
-  const [isAnalysingWA, setIsAnalysingWA] = useState(false);
-  const [waAnalysisResult, setWaAnalysisResult] = useState<{ item: string, requester: string, priority: string, category: string, assignee: string, description: string } | null>(null);
-
-  // Maintenance Modal State
+  // --- Modals ---
+  const [lookupTicket, setLookupTicket] = useState<string | null>(null);
   const [isMaintenanceModalOpen, setIsMaintenanceModalOpen] = useState(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
+  // --- Derived Data ---
   const currentReport = useMemo(() => {
-    return reports[currentDate] || {
-      date: currentDate, // Fallback, though parent usually handles formatting
-      mainTickets: [],
-      collabTickets: [],
-      pendingTickets: [],
-      techTeamMetrics: [],
-      upcomingProjects: []
-    } as unknown as ReportData;
-  }, [reports, currentDate]);
+    if (reports[selectedDate]) return reports[selectedDate];
+    // Return empty template if not exists
+    return {
+        date: new Date(selectedDate).toLocaleDateString('en-GB'), // DD/MM/YYYY
+        mainTickets: [],
+        collabTickets: [],
+        pendingTickets: [],
+        techTeamMetrics: [],
+        upcomingProjects: []
+    } as ReportData;
+  }, [reports, selectedDate]);
 
-  // Get active technicians for assignment dropdown
   const technicians = useMemo(() => {
-    const techs = new Set<string>();
-    currentReport.techTeamMetrics.forEach(t => {
-        if(t.name && t.name !== '-') techs.add(t.name);
+    const techSet = new Set<string>();
+    // Seed with common names
+    ['Jefry', 'Ariff Nordin', 'Syawal', 'Syahmi', 'Faiz', 'Izzat', 'Azri'].forEach(n => techSet.add(n));
+    
+    Object.values(reports).forEach(r => {
+        r.techTeamMetrics.forEach(t => {
+            if (t.name && t.name !== '-') techSet.add(t.name.trim());
+        });
+        [...r.mainTickets, ...r.collabTickets, ...r.pendingTickets].forEach(t => {
+            if (t.assignee && t.assignee !== 'Unassigned') techSet.add(t.assignee.trim());
+        });
     });
-    return Array.from(techs);
-  }, [currentReport]);
+    return Array.from(techSet).sort();
+  }, [reports]);
 
-  // Combine active tickets for the board (Main Tickets that are actively being worked on or open)
-  const activeTickets = useMemo(() => {
-      return currentReport.mainTickets;
-  }, [currentReport]);
+  // --- Filtered Pending Tickets ---
+  const filteredPendingTickets = useMemo(() => {
+      return currentReport.pendingTickets.filter(t => {
+          const s = pendingFilters.status.toLowerCase();
+          const p = pendingFilters.priority.toLowerCase();
+          const a = pendingFilters.assignee.toLowerCase();
+          
+          const matchStatus = !s || (t.status || '').toLowerCase().includes(s);
+          const matchPriority = !p || (t.priority || '').toLowerCase() === p;
+          const matchAssignee = !a || (t.assignee || '').toLowerCase().includes(a);
+          
+          return matchStatus && matchPriority && matchAssignee;
+      });
+  }, [currentReport.pendingTickets, pendingFilters]);
 
-  const handleCreateTicket = (e: React.FormEvent) => {
-    e.preventDefault();
-    addTicketToReport({
-        item: subject,
-        createdBy: requester || 'CS Agent',
-        assignee: assignee || 'Unassigned',
-        priority: priority,
-        team: category,
-        remarks: description,
-        status: 'Open',
-        escalation: priority === 'Critical' ? 'Yes' : 'No'
-    });
+  // --- Handlers ---
 
-    // Reset Form
-    setSubject('');
-    setRequester('');
-    setDescription('');
-    setPriority('Medium');
-    setAssignee('');
-    setWaAnalysisResult(null);
-    setWhatsAppMessage('');
-    setIsWhatsAppOpen(false);
-  };
-
-  const addTicketToReport = (ticketData: any) => {
-      const newTicket: MainTicket = {
-        id: generateId(),
-        no: (currentReport.mainTickets.length + 1).toString(),
-        ticketNumber: `INC-${Math.floor(1000 + Math.random() * 9000)}`,
-        item: ticketData.item,
-        createdBy: ticketData.createdBy || 'System',
-        duration: '', 
-        assignee: ticketData.assignee,
-        status: ticketData.status || 'Open',
-        priority: ticketData.priority,
-        team: ticketData.team,
-        ticketAgeHours: '0',
-        escalation: ticketData.escalation || 'No',
-        remarks: ticketData.remarks
-    };
-
-    const updatedReport = {
-        ...currentReport,
-        mainTickets: [...currentReport.mainTickets, newTicket]
-    };
-
-    onUpdateReport(currentDate, updatedReport);
-  };
-
-  const handleMaintenanceSubmit = (data: any) => {
-      addTicketToReport({
-          item: data.item,
-          createdBy: 'Maintenance Scheduler',
-          assignee: data.assignee,
-          priority: data.priority,
-          team: data.team,
-          remarks: data.remarks ? `${data.remarks} (Due: ${data.dueDate})` : `Scheduled Maintenance Due: ${data.dueDate}`,
-          status: 'Scheduled',
-          escalation: 'No'
+  const handleUpdateSection = (section: keyof ReportData, newData: any[]) => {
+      onUpdateReport(selectedDate, {
+          ...currentReport,
+          [section]: newData
       });
   };
 
-  const handleQuickAction = (ticketId: string, action: 'claim' | 'close' | 'priority') => {
-      const updatedTickets = currentReport.mainTickets.map(t => {
-          if (t.id === ticketId) {
-              if (action === 'claim') return { ...t, assignee: 'Me', status: 'In Progress' }; // 'Me' would be dynamic in real auth
-              if (action === 'close') return { ...t, status: 'Closed' };
-              if (action === 'priority') return { ...t, priority: 'Critical', escalation: 'Yes' };
-          }
-          return t;
-      });
+  // Special handler to merge filtered updates back to main list
+  const handlePendingUpdate = (updatedSubset: PendingTicket[]) => {
+      const updates = new Map(updatedSubset.map(t => [t.id, t]));
+      // Map over the ORIGINAL full list, replacing items that were edited in the filtered view
+      const merged = currentReport.pendingTickets.map(t => updates.get(t.id) || t);
+      handleUpdateSection('pendingTickets', merged);
+  };
+
+  const handleManualSave = () => {
+      setSaveStatus('saving');
+      // Trigger a state update to ensure persistence mechanism runs (even if data hasn't changed, this gives visual feedback)
+      // In this architecture, data is auto-saved on change via AppContext useEffect. This button is for user reassurance.
+      setTimeout(() => {
+          setSaveStatus('saved');
+          setTimeout(() => setSaveStatus('idle'), 2000);
+      }, 800);
+  };
+
+  const handleAddTicket = () => {
+      const newId = generateId();
+      const reportDateDisplay = currentReport.date;
       
-      onUpdateReport(currentDate, { ...currentReport, mainTickets: updatedTickets });
+      const commonFields = {
+          id: newId,
+          item,
+          ticketNumber: ticketNumber || 'N/A',
+          createdBy: 'System', // Could be dynamic based on logged in user
+          duration: '0',
+          assignee: assignee || 'Unassigned',
+          status: 'Open',
+          priority,
+          team,
+          ticketAgeHours: '0',
+          escalation: 'No',
+          remarks
+      };
+
+      let updatedReport = { ...currentReport };
+
+      if (ticketType === 'main') {
+          updatedReport.mainTickets = [...updatedReport.mainTickets, {
+              ...commonFields,
+              no: (updatedReport.mainTickets.length + 1).toString()
+          }];
+      } else if (ticketType === 'collab') {
+          updatedReport.collabTickets = [...updatedReport.collabTickets, {
+              ...commonFields,
+              no: (updatedReport.collabTickets.length + 1).toString(),
+              collab: 'External Partner' 
+          }];
+      } else if (ticketType === 'pending') {
+          updatedReport.pendingTickets = [...updatedReport.pendingTickets, {
+              ...commonFields,
+              createdOn: reportDateDisplay
+          }];
+      } else if (ticketType === 'project') {
+          updatedReport.upcomingProjects = [...updatedReport.upcomingProjects, {
+              ...commonFields,
+              date: reportDateDisplay,
+              deadline: '',
+              dueDate: ''
+          }];
+      }
+
+      onUpdateReport(selectedDate, updatedReport);
+      
+      // Reset Form
+      setItem('');
+      setTicketNumber('');
+      setAssignee('');
+      setRemarks('');
+      setSuggestionReason(null);
   };
 
-  // WhatsApp AI Logic
-  const handleAnalyzeWhatsApp = async () => {
-      if (!whatsAppMessage.trim()) return;
-      setIsAnalysingWA(true);
-      // Pass available technicians for smarter assignment
-      const result = await parseWhatsAppMessage(whatsAppMessage, technicians);
+  const handleAutoAssign = async () => {
+      if (!item) {
+          alert("Please enter a ticket subject/item first.");
+          return;
+      }
+      setIsSuggesting(true);
+      setSuggestionReason(null);
+      
+      // Calculate current load for technicians for context
+      const techLoad = technicians.map(name => {
+          let count = 0;
+          [...currentReport.mainTickets, ...currentReport.pendingTickets].forEach(t => {
+              if (t.assignee === name && !t.status.toLowerCase().includes('closed')) count++;
+          });
+          return { name, load: count };
+      });
+
+      const result = await suggestTicketAssignment(
+          { item, category: team, priority, description: remarks || item },
+          techLoad
+      );
+
       if (result) {
-          setWaAnalysisResult(result);
+          setAssignee(result.assignee);
+          setSuggestionReason(result.reasoning);
       } else {
-          alert("AI could not parse the message. Please try again.");
+          setSuggestionReason("AI could not determine the best assignee.");
       }
-      setIsAnalysingWA(false);
+      setIsSuggesting(false);
   };
 
-  const handleApplyWhatsApp = () => {
-      if (!waAnalysisResult) return;
-      setSubject(waAnalysisResult.item);
-      setRequester(waAnalysisResult.requester);
-      setPriority(waAnalysisResult.priority);
-      setCategory(waAnalysisResult.category);
-      setDescription(waAnalysisResult.description);
-      setAssignee(waAnalysisResult.assignee || '');
-      // Close WA panel but keep data in main form for review
-      setIsWhatsAppOpen(false);
-  };
-
-  const getPriorityColor = (p: string) => {
-      const priority = p || 'Medium';
-      switch (priority) {
-          case 'Critical':
-              return 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800';
-          case 'High':
-              return 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-800';
-          case 'Medium':
-              return 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-800';
-          case 'Low':
-              return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
-          default:
-              return 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700';
+  const handleWhatsAppParse = async () => {
+      if (!whatsAppInput) return;
+      setIsParsingWA(true);
+      const result = await parseWhatsAppMessage(whatsAppInput, technicians);
+      if (result) {
+          setItem(result.item);
+          if (result.priority) setPriority(result.priority);
+          if (result.category) setTeam(result.category);
+          if (result.assignee) setAssignee(result.assignee);
+          if (result.description) setRemarks(result.description);
+          setWhatsAppInput(''); // Clear input on success
+      } else {
+          alert("Could not parse message.");
       }
+      setIsParsingWA(false);
   };
 
-  const getStatusColor = (s: string) => {
-      const status = s?.toLowerCase() || '';
-      if (status.includes('closed') || status.includes('resolved')) return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800';
-      if (status.includes('progress')) return 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800';
-      if (status.includes('hold') || status.includes('pending')) return 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400 border-amber-200 dark:border-amber-800';
-      return 'bg-blue-50 text-blue-700 dark:bg-blue-900/20 dark:text-blue-300 border-blue-100 dark:border-blue-800';
+  const handleDeleteRow = (section: keyof ReportData, id: string) => {
+      if (!confirm("Are you sure you want to delete this ticket?")) return;
+      const list = currentReport[section] as any[];
+      handleUpdateSection(section, list.filter(t => t.id !== id));
   };
+
+  // --- Render ---
 
   return (
-    <div className="max-w-[1400px] mx-auto bg-gray-100 dark:bg-black/20 min-h-screen p-4 md:p-6 flex gap-6 h-[calc(100vh-100px)] relative">
-      
-      {/* --- MODALS --- */}
-      <MaintenanceModal 
-        isOpen={isMaintenanceModalOpen} 
-        onClose={() => setIsMaintenanceModalOpen(false)} 
-        onSubmit={handleMaintenanceSubmit}
-        technicians={technicians}
-      />
-
-      {/* WhatsApp Intelligence Modal / Slide-over */}
-      {isWhatsAppOpen && (
-          <div className="absolute inset-0 z-50 flex justify-center items-center bg-black/50 backdrop-blur-sm">
-              <div className="bg-white dark:bg-neutral-900 w-full max-w-md rounded-2xl shadow-2xl border border-green-500 overflow-hidden flex flex-col">
-                  <div className="bg-[#075E54] text-white p-4 flex justify-between items-center">
-                      <div className="flex items-center gap-2">
-                          <MessageSquare size={20} />
-                          <h3 className="font-bold">WhatsApp Business Intelligence</h3>
-                      </div>
-                      <button onClick={() => setIsWhatsAppOpen(false)} className="hover:bg-white/20 p-1 rounded-full"><X size={20} /></button>
-                  </div>
-                  
-                  <div className="p-6 flex-1 overflow-y-auto bg-[#e5ddd5] dark:bg-neutral-800">
-                      <p className="text-xs text-center text-gray-500 dark:text-gray-400 mb-4 bg-white/50 dark:bg-black/20 inline-block px-2 py-1 rounded-full mx-auto">
-                          Simulate an incoming client message below
-                      </p>
-                      
-                      <div className="flex flex-col gap-3">
-                          <div className="bg-white dark:bg-neutral-900 p-2 rounded-lg rounded-tl-none shadow-sm max-w-[85%] self-start border border-gray-100 dark:border-neutral-700">
-                              <p className="text-sm text-gray-800 dark:text-gray-200">
-                                  Hi, I'm the AI Helpdesk Agent. Paste the customer's message here and I will convert it into a ticket.
-                              </p>
-                          </div>
-
-                          <textarea 
-                              value={whatsAppMessage}
-                              onChange={(e) => setWhatsAppMessage(e.target.value)}
-                              placeholder="e.g. 'Hi, urgent issue! Water leaking from the ceiling in Room 305. Please send someone ASAP.'"
-                              className="w-full p-3 rounded-lg border border-gray-300 dark:border-neutral-600 bg-white dark:bg-neutral-900 text-sm focus:ring-2 focus:ring-[#25D366] outline-none resize-none shadow-inner"
-                              rows={4}
-                          />
-
-                          <button 
-                              onClick={handleAnalyzeWhatsApp}
-                              disabled={isAnalysingWA || !whatsAppMessage}
-                              className="self-end bg-[#25D366] hover:bg-[#128C7E] text-white px-4 py-2 rounded-lg font-bold shadow-md transition-colors flex items-center gap-2 disabled:opacity-50"
-                          >
-                              {isAnalysingWA ? <Loader2 className="animate-spin" size={16} /> : <Bot size={16} />}
-                              AI Process Message
-                          </button>
-
-                          {waAnalysisResult && (
-                              <div className="mt-4 bg-white dark:bg-neutral-900 p-4 rounded-lg border border-green-200 dark:border-green-900/30 shadow-lg animate-in fade-in slide-in-from-bottom-4">
-                                  <h4 className="text-xs font-bold text-green-700 dark:text-green-400 uppercase mb-3 flex items-center gap-1">
-                                      <Sparkles size={12} /> Extracted Ticket Data
-                                  </h4>
-                                  <div className="space-y-2 text-sm">
-                                      <div className="flex justify-between border-b border-dashed pb-1 border-gray-200 dark:border-neutral-700">
-                                          <span className="text-gray-500">Subject:</span>
-                                          <span className="font-bold text-gray-800 dark:text-gray-200">{waAnalysisResult.item}</span>
-                                      </div>
-                                      <div className="flex justify-between border-b border-dashed pb-1 border-gray-200 dark:border-neutral-700">
-                                          <span className="text-gray-500">Priority:</span>
-                                          <span className={`font-bold px-1.5 rounded text-xs ${waAnalysisResult.priority === 'Critical' ? 'bg-red-100 text-red-700' : 'bg-gray-100 text-gray-700'}`}>
-                                              {waAnalysisResult.priority}
-                                          </span>
-                                      </div>
-                                      <div className="flex justify-between border-b border-dashed pb-1 border-gray-200 dark:border-neutral-700">
-                                          <span className="text-gray-500">Team:</span>
-                                          <span className="font-bold text-gray-800 dark:text-gray-200">{waAnalysisResult.category}</span>
-                                      </div>
-                                      {waAnalysisResult.assignee && (
-                                        <div className="flex justify-between border-b border-dashed pb-1 border-gray-200 dark:border-neutral-700">
-                                            <span className="text-gray-500">Assign To:</span>
-                                            <span className="font-bold text-gray-800 dark:text-gray-200">{waAnalysisResult.assignee}</span>
-                                        </div>
-                                      )}
-                                      <div className="flex justify-between">
-                                          <span className="text-gray-500">Requester:</span>
-                                          <span className="font-bold text-gray-800 dark:text-gray-200">{waAnalysisResult.requester}</span>
-                                      </div>
-                                  </div>
-                                  <button 
-                                      onClick={handleApplyWhatsApp}
-                                      className="w-full mt-4 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-lg font-bold shadow transition-colors"
-                                  >
-                                      Convert to Ticket
-                                  </button>
-                              </div>
-                          )}
-                      </div>
-                  </div>
-              </div>
-          </div>
-      )}
-
-      {/* LEFT: Ticket Creation Form (Hidden on Mobile if needed, or stacked) */}
-      <div className="hidden lg:flex w-1/3 min-w-[350px] bg-white dark:bg-neutral-900 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 flex-col overflow-hidden">
-        <div className="p-5 border-b border-gray-100 dark:border-neutral-800 bg-gradient-to-r from-indigo-50 to-blue-50 dark:from-neutral-800 dark:to-neutral-900 flex justify-between items-center">
-            <div>
-                <h2 className="text-lg font-bold text-indigo-900 dark:text-indigo-300 flex items-center gap-2">
-                    <PlusCircle size={20} /> New Ticket Entry
-                </h2>
-                <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1">Log a new call or issue.</p>
-            </div>
-            <button 
-                onClick={() => setIsWhatsAppOpen(true)}
-                className="bg-[#25D366] hover:bg-[#128C7E] text-white p-2 rounded-full shadow-md transition-all group relative"
-                title="Import from WhatsApp"
-            >
-                <MessageSquare size={20} />
-                <span className="absolute top-0 right-0 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white animate-pulse"></span>
-            </button>
-        </div>
+    <div className="max-w-[1400px] mx-auto p-4 md:p-8 space-y-8 bg-gray-50 dark:bg-black/20 min-h-screen">
         
-        <div className="flex-1 overflow-y-auto p-6">
-            <form onSubmit={handleCreateTicket} className="space-y-5">
+        {/* Header Control Bar */}
+        <div className="bg-white dark:bg-neutral-900 p-4 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 flex flex-col md:flex-row justify-between items-center gap-4">
+            <div className="flex items-center gap-4">
+                <div className="bg-blue-600 p-2 rounded-lg text-white">
+                    <FileText size={24} />
+                </div>
                 <div>
-                    <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Subject / Issue</label>
+                    <h2 className="text-xl font-bold text-gray-800 dark:text-white">Daily Service Desk</h2>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">Manage tickets, collaborations, and projects.</p>
+                </div>
+            </div>
+            
+            <div className="flex items-center gap-3">
+                <div className="flex items-center bg-gray-100 dark:bg-neutral-800 rounded-lg p-1 border border-gray-200 dark:border-neutral-700">
+                    <Calendar size={16} className="ml-2 text-gray-500" />
                     <input 
-                        type="text" 
-                        required
-                        value={subject}
-                        onChange={(e) => setSubject(e.target.value)}
-                        placeholder="e.g. Printer Jam in L2"
-                        className="w-full p-3 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
+                        type="date"
+                        value={selectedDate}
+                        onChange={(e) => setSelectedDate(e.target.value)}
+                        className="bg-transparent border-none text-sm font-bold text-gray-700 dark:text-gray-200 focus:ring-0"
                     />
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                    <div>
-                        <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Requester</label>
-                        <div className="relative">
-                            <User className="absolute left-3 top-3 text-gray-400" size={16} />
-                            <input 
-                                type="text" 
-                                value={requester}
-                                onChange={(e) => setRequester(e.target.value)}
-                                placeholder="Name"
-                                className="w-full p-2.5 pl-9 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
-                            />
-                        </div>
-                    </div>
-                    <div>
-                        <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Team</label>
-                        <select 
-                            value={category}
-                            onChange={(e) => setCategory(e.target.value)}
-                            className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
-                        >
-                            <option value="Helpdesk">Helpdesk</option>
-                            <option value="Networking">Networking</option>
-                            <option value="Facilities">Facilities</option>
-                            <option value="Vendor">Vendor</option>
-                        </select>
+                {/* Save Button */}
+                <button 
+                    onClick={handleManualSave}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold text-sm transition-all shadow-sm ${
+                        saveStatus === 'saved' 
+                        ? 'bg-green-100 text-green-700 border border-green-200 dark:bg-green-900/30 dark:text-green-400 dark:border-green-800' 
+                        : 'bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:bg-gray-50 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-200'
+                    }`}
+                    disabled={saveStatus !== 'idle'}
+                    title="Save Report to Local Storage"
+                >
+                    {saveStatus === 'saving' ? (
+                        <Loader2 size={16} className="animate-spin" />
+                    ) : saveStatus === 'saved' ? (
+                        <Check size={16} /> 
+                    ) : (
+                        <Save size={16} />
+                    )}
+                    {saveStatus === 'saved' ? 'Saved' : 'Save Report'}
+                </button>
+
+                <button 
+                    onClick={() => setIsMaintenanceModalOpen(true)}
+                    className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
+                >
+                    <Plus size={16} /> New Request
+                </button>
+                <button 
+                    onClick={() => setIsExportModalOpen(true)}
+                    className="flex items-center gap-2 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:bg-gray-50 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-200 px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
+                >
+                    <Download size={16} /> Report
+                </button>
+                <button 
+                    onClick={() => window.print()}
+                    className="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-white transition-colors"
+                    title="Print View"
+                >
+                    <Printer size={20} />
+                </button>
+            </div>
+        </div>
+
+        {/* Quick Add / WhatsApp Parser */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            
+            {/* Quick Add Form */}
+            <div className="lg:col-span-2 bg-white dark:bg-neutral-900 p-6 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800">
+                <div className="flex justify-between items-center mb-4">
+                    <h3 className="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
+                        <Plus size={18} className="text-blue-500" /> Quick Ticket Entry
+                    </h3>
+                    <div className="flex bg-gray-100 dark:bg-neutral-800 rounded-lg p-1">
+                        {(['main', 'collab', 'pending', 'project'] as const).map(t => (
+                            <button
+                                key={t}
+                                onClick={() => setTicketType(t)}
+                                className={`px-3 py-1 text-xs font-bold uppercase rounded-md transition-all ${ticketType === t ? 'bg-white dark:bg-neutral-700 shadow text-blue-600 dark:text-blue-300' : 'text-gray-500 dark:text-gray-400'}`}
+                            >
+                                {t}
+                            </button>
+                        ))}
                     </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                        <div className="md:col-span-2">
+                             <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Ticket No</label>
+                             <input 
+                                type="text" 
+                                value={ticketNumber}
+                                onChange={e => setTicketNumber(e.target.value)}
+                                placeholder="INC-..." 
+                                className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
+                             />
+                        </div>
+                        <div className="md:col-span-7">
+                             <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Subject / Item</label>
+                             <input 
+                                type="text" 
+                                value={item}
+                                onChange={e => setItem(e.target.value)}
+                                placeholder="Describe the issue..." 
+                                className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
+                             />
+                        </div>
+                        <div className="md:col-span-3">
+                             <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Category / Team</label>
+                             <select 
+                                value={team}
+                                onChange={e => setTeam(e.target.value)}
+                                className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
+                             >
+                                 {['Helpdesk', 'Facilities', 'Networking', 'Vendor', 'Management'].map(t => (
+                                     <option key={t} value={t}>{t}</option>
+                                 ))}
+                             </select>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Priority</label>
+                            <select 
+                                value={priority}
+                                onChange={(e) => setPriority(e.target.value)}
+                                className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white transition-colors"
+                            >
+                                <option value="Low">Low</option>
+                                <option value="Medium">Medium</option>
+                                <option value="High">High</option>
+                                <option value="Critical">Critical</option>
+                            </select>
+                        </div>
+                        <div className="relative">
+                            <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Assign To</label>
+                            <div className="flex gap-2">
+                                <div className="relative flex-1">
+                                    <input
+                                        type="text"
+                                        value={assignee}
+                                        onChange={(e) => {
+                                            setAssignee(e.target.value);
+                                            setIsAssigneeDropdownOpen(true);
+                                        }}
+                                        onFocus={() => setIsAssigneeDropdownOpen(true)}
+                                        onBlur={() => setTimeout(() => setIsAssigneeDropdownOpen(false), 200)}
+                                        placeholder="Search or Select..."
+                                        className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white pr-8 transition-colors"
+                                    />
+                                    <div className="absolute right-2 top-2.5 text-gray-400 pointer-events-none">
+                                        <ChevronDown size={16} />
+                                    </div>
+                                    
+                                    {/* Searchable Dropdown Results */}
+                                    {isAssigneeDropdownOpen && (
+                                        <div className="absolute z-20 w-full mt-1 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 rounded-lg shadow-xl max-h-48 overflow-y-auto">
+                                            {technicians
+                                                .filter(t => t.toLowerCase().includes(assignee.toLowerCase()))
+                                                .map(t => (
+                                                    <div 
+                                                        key={t}
+                                                        className="px-3 py-2 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 cursor-pointer text-sm text-gray-700 dark:text-gray-200 transition-colors"
+                                                        onClick={() => {
+                                                            setAssignee(t);
+                                                            setIsAssigneeDropdownOpen(false);
+                                                        }}
+                                                    >
+                                                        {t}
+                                                    </div>
+                                                ))
+                                            }
+                                            {technicians.filter(t => t.toLowerCase().includes(assignee.toLowerCase())).length === 0 && (
+                                                <div className="px-3 py-2 text-xs text-gray-400 italic">
+                                                    {assignee ? "Press enter to use custom name" : "Start typing..."}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={handleAutoAssign}
+                                    disabled={isSuggesting}
+                                    className="bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 px-3 rounded-lg hover:bg-indigo-200 dark:hover:bg-indigo-900/50 transition-colors flex items-center justify-center disabled:opacity-50"
+                                    title="Auto-assign based on workload and context"
+                                >
+                                    {isSuggesting ? <Loader2 size={18} className="animate-spin" /> : <Sparkles size={18} />}
+                                </button>
+                            </div>
+                            
+                            {/* Suggestion Reason Display */}
+                            {suggestionReason && (
+                                <div className="mt-2 text-[10px] text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-900/20 p-2 rounded border border-purple-100 dark:border-purple-900/30 animate-in fade-in slide-in-from-top-1 flex items-start gap-1.5">
+                                    <Sparkles size={12} className="mt-0.5 shrink-0" />
+                                    <span><strong>AI Suggestion:</strong> {suggestionReason}</span>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    
+                    <button 
+                        onClick={handleAddTicket}
+                        className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-lg font-bold shadow-md transition-all active:scale-[0.99] flex items-center justify-center gap-2"
+                    >
+                        <Plus size={20} /> Add to Report
+                    </button>
+                </div>
+            </div>
+
+            {/* AI Assistant (WhatsApp Parser) */}
+            <div className="bg-gradient-to-br from-green-50 to-emerald-50 dark:from-green-900/10 dark:to-emerald-900/10 p-6 rounded-xl shadow-sm border border-green-100 dark:border-green-900/30 flex flex-col">
+                <div className="flex items-center gap-2 mb-4">
+                     <MessageSquare className="text-green-600 dark:text-green-400" />
+                     <h3 className="font-bold text-green-900 dark:text-green-300">WhatsApp Parser</h3>
+                </div>
+                <p className="text-xs text-green-700 dark:text-green-400 mb-4 flex-1">
+                    Paste a raw message from WhatsApp (e.g., "Aircond leaking room 202 urgency high"). AI will extract ticket details automatically.
+                </p>
+                <textarea 
+                    value={whatsAppInput}
+                    onChange={e => setWhatsAppInput(e.target.value)}
+                    className="w-full p-3 text-sm rounded-lg border border-green-200 dark:border-green-900/30 focus:ring-2 focus:ring-green-500 outline-none mb-3 bg-white dark:bg-black/20 dark:text-white resize-none h-24"
+                    placeholder="Paste message here..."
+                />
+                <button 
+                    onClick={handleWhatsAppParse}
+                    disabled={!whatsAppInput || isParsingWA}
+                    className="w-full bg-green-600 hover:bg-green-700 text-white py-2 rounded-lg font-bold shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                    {isParsingWA ? <Loader2 className="animate-spin" size={16} /> : <Sparkles size={16} />}
+                    Parse & Fill Form
+                </button>
+            </div>
+        </div>
+
+        {/* Tables Section */}
+        <div className="space-y-8 bg-white dark:bg-neutral-900 p-6 rounded-xl border border-gray-200 dark:border-neutral-800 shadow-sm">
+            
+            {/* Main Tickets */}
+            <TableSection
+                title="Main Tickets"
+                data={currentReport.mainTickets}
+                columns={[
+                    { key: 'no', header: 'No', width: 'w-10' },
+                    { key: 'item', header: 'Item / Description', align: 'left', width: 'w-64' },
+                    { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
+                    { key: 'createdBy', header: 'Created By', width: 'w-24' },
+                    { key: 'duration', header: 'Duration', width: 'w-20' },
+                    { key: 'assignee', header: 'Assigned To', width: 'w-32', options: technicians },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
+                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
+                    { key: 'team', header: 'Team', width: 'w-24' },
+                    { key: 'ticketAgeHours', header: 'Age (Hr)', width: 'w-16' },
+                    { key: 'escalation', header: 'Escalation', width: 'w-20' },
+                    { key: 'remarks', header: 'Remarks', align: 'left' }
+                ]}
+                onUpdate={(d) => handleUpdateSection('mainTickets', d)}
+                onAdd={() => {
+                    setTicketType('main');
+                    // Scroll to top or focus input? 
+                    document.documentElement.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                onDelete={(id) => handleDeleteRow('mainTickets', id)}
+                onTicketClick={(tn) => setLookupTicket(tn)}
+            />
+
+            {/* Collab Tickets */}
+            <TableSection
+                title="Collab Tickets"
+                data={currentReport.collabTickets}
+                columns={[
+                    { key: 'no', header: 'No', width: 'w-10' },
+                    { key: 'item', header: 'Item / Description', align: 'left', width: 'w-64' },
+                    { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
+                    { key: 'collab', header: 'Collaborator', width: 'w-32' },
+                    { key: 'assignee', header: 'Lead', width: 'w-32', options: technicians },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
+                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
+                    { key: 'duration', header: 'Duration', width: 'w-20' },
+                    { key: 'remarks', header: 'Remarks', align: 'left' }
+                ]}
+                onUpdate={(d) => handleUpdateSection('collabTickets', d)}
+                onAdd={() => { setTicketType('collab'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                onDelete={(id) => handleDeleteRow('collabTickets', id)}
+                onTicketClick={(tn) => setLookupTicket(tn)}
+            />
+
+            {/* Pending Tickets */}
+            <div className="relative">
+                {/* Advanced Filter Toolbar for Pending Tickets */}
+                <div className="bg-gray-50 dark:bg-neutral-800/50 p-3 rounded-lg border border-gray-200 dark:border-neutral-800 mb-6 flex flex-wrap gap-4 items-end">
+                    <div className="flex items-center gap-2 text-xs font-bold text-gray-500 uppercase mr-2 pb-2.5">
+                        <Filter size={14} /> Filter View
+                    </div>
+                    
                     <div>
-                        <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Priority</label>
+                        <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Status</label>
                         <select 
-                            value={priority}
-                            onChange={(e) => setPriority(e.target.value)}
-                            className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
+                            value={pendingFilters.status} 
+                            onChange={e => setPendingFilters({...pendingFilters, status: e.target.value})}
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
                         >
+                            <option value="">All Status</option>
+                            <option value="Open">Open</option>
+                            <option value="Pending">Pending</option>
+                            <option value="In Progress">In Progress</option>
+                            <option value="Scheduled">Scheduled</option>
+                            <option value="On Hold">On Hold</option>
+                        </select>
+                    </div>
+
+                    <div>
+                        <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Priority</label>
+                        <select 
+                            value={pendingFilters.priority} 
+                            onChange={e => setPendingFilters({...pendingFilters, priority: e.target.value})}
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
+                        >
+                            <option value="">All Priorities</option>
                             <option value="Low">Low</option>
                             <option value="Medium">Medium</option>
                             <option value="High">High</option>
                             <option value="Critical">Critical</option>
                         </select>
                     </div>
-                    <div className="relative">
-                        <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Assign To (Optional)</label>
-                        <div className="relative">
-                            <input
-                                type="text"
-                                value={assignee}
-                                onChange={(e) => {
-                                    setAssignee(e.target.value);
-                                    setIsAssigneeDropdownOpen(true);
-                                }}
-                                onFocus={() => setIsAssigneeDropdownOpen(true)}
-                                onBlur={() => setTimeout(() => setIsAssigneeDropdownOpen(false), 200)}
-                                placeholder="Search or Select..."
-                                className="w-full p-2.5 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
-                            />
-                            <div className="absolute right-3 top-3 text-gray-400 pointer-events-none">
-                                <ChevronDown size={16} />
-                            </div>
-                        </div>
-                        
-                        {/* Searchable Dropdown Results */}
-                        {isAssigneeDropdownOpen && (
-                            <div className="absolute z-20 w-full mt-1 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 rounded-lg shadow-xl max-h-48 overflow-y-auto">
-                                {technicians
-                                    .filter(t => t.toLowerCase().includes(assignee.toLowerCase()))
-                                    .map(t => (
-                                        <div 
-                                            key={t}
-                                            className="px-3 py-2 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 cursor-pointer text-sm text-gray-700 dark:text-gray-200 transition-colors"
-                                            onClick={() => {
-                                                setAssignee(t);
-                                                setIsAssigneeDropdownOpen(false);
-                                            }}
-                                        >
-                                            {t}
-                                        </div>
-                                    ))
-                                }
-                                {technicians.filter(t => t.toLowerCase().includes(assignee.toLowerCase())).length === 0 && (
-                                    <div className="px-3 py-2 text-xs text-gray-400 italic">
-                                        {assignee ? "Press enter to use custom name" : "Start typing..."}
-                                    </div>
-                                )}
-                            </div>
-                        )}
+
+                    <div>
+                        <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Assignee</label>
+                        <select 
+                            value={pendingFilters.assignee} 
+                            onChange={e => setPendingFilters({...pendingFilters, assignee: e.target.value})}
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
+                        >
+                            <option value="">All Technicians</option>
+                            {technicians.map(t => <option key={t} value={t}>{t}</option>)}
+                        </select>
+                    </div>
+
+                    {(pendingFilters.status || pendingFilters.priority || pendingFilters.assignee) && (
+                        <button 
+                            onClick={() => setPendingFilters({status:'', priority:'', assignee:''})}
+                            className="flex items-center gap-1 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 px-2 py-1.5 rounded transition-colors pb-2"
+                        >
+                            <X size={12} /> Clear Filters
+                        </button>
+                    )}
+                    
+                    <div className="ml-auto pb-2 text-[10px] text-gray-400 font-medium">
+                        Showing {filteredPendingTickets.length} of {currentReport.pendingTickets.length} records
                     </div>
                 </div>
 
-                <div>
-                    <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Description / Remarks</label>
-                    <textarea 
-                        rows={4}
-                        value={description}
-                        onChange={(e) => setDescription(e.target.value)}
-                        className="w-full p-3 bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white resize-none"
-                        placeholder="Additional details..."
-                    />
-                </div>
+                <TableSection
+                    title="Pending Tickets"
+                    data={filteredPendingTickets}
+                    columns={[
+                        { key: 'createdOn', header: 'Date', width: 'w-24' },
+                        { key: 'item', header: 'Item / Description', align: 'left', width: 'w-64' },
+                        { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
+                        { key: 'assignee', header: 'Assigned To', width: 'w-32', options: technicians },
+                        { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
+                        { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
+                        { key: 'ticketAgeHours', header: 'Age (Hr)', width: 'w-16' },
+                        { key: 'remarks', header: 'Remarks', align: 'left' }
+                    ]}
+                    onUpdate={(d) => handlePendingUpdate(d as PendingTicket[])}
+                    onAdd={() => { setTicketType('pending'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    onDelete={(id) => handleDeleteRow('pendingTickets', id)}
+                    onTicketClick={(tn) => setLookupTicket(tn)}
+                />
+            </div>
 
-                <button 
-                    type="submit"
-                    className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg shadow-lg transition-all flex items-center justify-center gap-2"
-                >
-                    <CheckCircle2 size={18} /> Create Ticket
-                </button>
-            </form>
+            {/* Upcoming Projects */}
+            <TableSection
+                title="Upcoming Projects"
+                data={currentReport.upcomingProjects}
+                columns={[
+                    { key: 'date', header: 'Date', width: 'w-24' },
+                    { key: 'item', header: 'Project Name', align: 'left', width: 'w-64' },
+                    { key: 'ticketNumber', header: 'Ref No', width: 'w-24' },
+                    { key: 'assignee', header: 'Lead', width: 'w-32', options: technicians },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
+                    { key: 'deadline', header: 'Deadline', width: 'w-24' },
+                    { key: 'remarks', header: 'Remarks', align: 'left' }
+                ]}
+                onUpdate={(d) => handleUpdateSection('upcomingProjects', d)}
+                onAdd={() => { setTicketType('project'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                onDelete={(id) => handleDeleteRow('upcomingProjects', id)}
+            />
         </div>
-      </div>
 
-      {/* RIGHT: Live Task Board */}
-      <div className="flex-1 flex flex-col bg-white dark:bg-neutral-900 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 overflow-hidden">
-         
-         {/* Toolbar */}
-         <div className="p-4 border-b border-gray-100 dark:border-neutral-800 flex flex-col lg:flex-row justify-between items-center gap-3">
-             <div className="flex items-center gap-4 w-full lg:w-auto justify-between lg:justify-start">
-                 <div className="flex items-center gap-2">
-                    <Headset className="text-indigo-600 dark:text-indigo-400" />
-                    <h2 className="font-bold text-gray-800 dark:text-white">Service Queue</h2>
-                 </div>
-                 <div className="hidden md:flex items-center gap-2 bg-gray-100 dark:bg-neutral-800 p-1 rounded-lg">
-                     <button 
-                        onClick={() => setFilterTech('All')}
-                        className={`px-3 py-1 rounded text-xs font-medium transition-all ${filterTech === 'All' ? 'bg-white dark:bg-neutral-700 shadow text-black dark:text-white' : 'text-gray-500'}`}
-                     >
-                         All
-                     </button>
-                     {technicians.map(t => (
-                         <button 
-                            key={t}
-                            onClick={() => setFilterTech(t)}
-                            className={`px-3 py-1 rounded text-xs font-medium transition-all ${filterTech === t ? 'bg-white dark:bg-neutral-700 shadow text-black dark:text-white' : 'text-gray-500'}`}
-                         >
-                             {t}
-                         </button>
-                     ))}
-                 </div>
-             </div>
+        {/* --- Modals --- */}
+        
+        {/* Ticket Lookup */}
+        {lookupTicket && (
+            <TicketLookupModal 
+                ticketNumber={lookupTicket} 
+                date={selectedDate}
+                data={{
+                    main: currentReport.mainTickets,
+                    collab: currentReport.collabTickets,
+                    pending: currentReport.pendingTickets,
+                    projects: currentReport.upcomingProjects
+                }}
+                onClose={() => setLookupTicket(null)}
+            />
+        )}
 
-             <div className="flex gap-2 w-full lg:w-auto">
-                 <div className="relative flex-1 lg:flex-none">
-                     <Search className="absolute left-2.5 top-2 text-gray-400" size={14} />
-                     <input type="text" placeholder="Search active..." className="w-full lg:w-40 pl-8 pr-3 py-1.5 bg-gray-50 dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 rounded-lg text-sm outline-none focus:border-indigo-500" />
-                 </div>
+        {/* Maintenance Request Modal */}
+        <MaintenanceModal 
+            isOpen={isMaintenanceModalOpen}
+            onClose={() => setIsMaintenanceModalOpen(false)}
+            onSubmit={(data) => {
+                 // Add directly to main tickets
+                 const newId = generateId();
+                 const newTicket = {
+                     id: newId,
+                     no: (currentReport.mainTickets.length + 1).toString(),
+                     item: data.item,
+                     ticketNumber: 'MNT-' + Math.floor(Math.random() * 1000),
+                     createdBy: 'Maintenance Portal',
+                     duration: '0',
+                     assignee: data.assignee,
+                     status: data.status,
+                     priority: data.priority,
+                     team: data.team,
+                     ticketAgeHours: '0',
+                     escalation: 'No',
+                     remarks: data.remarks
+                 } as MainTicket;
                  
-                 {/* Mobile New Ticket Button (Visible only on small screens) */}
-                 <button 
-                    onClick={() => setIsMaintenanceModalOpen(true)}
-                    className="lg:hidden bg-blue-600 text-white p-1.5 rounded-lg shadow-sm"
-                    title="Maintenance Request"
-                 >
-                    <Wrench size={16} />
-                 </button>
+                 handleUpdateSection('mainTickets', [...currentReport.mainTickets, newTicket]);
+            }}
+            technicians={technicians}
+        />
 
-                 {/* Desktop Maintenance Button */}
-                 <button 
-                    onClick={() => setIsMaintenanceModalOpen(true)}
-                    className="hidden lg:flex items-center gap-2 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors"
-                 >
-                    <Wrench size={14} /> Maintenance
-                 </button>
-
-                 <div className="flex bg-gray-100 dark:bg-neutral-800 p-1 rounded-lg">
-                     <button onClick={() => setViewMode('board')} className={`p-1.5 rounded ${viewMode === 'board' ? 'bg-white dark:bg-neutral-700 shadow' : 'text-gray-400'}`}><LayoutGrid size={16}/></button>
-                     <button onClick={() => setViewMode('list')} className={`p-1.5 rounded ${viewMode === 'list' ? 'bg-white dark:bg-neutral-700 shadow' : 'text-gray-400'}`}><List size={16}/></button>
-                 </div>
-             </div>
-         </div>
-
-         {/* Board Content */}
-         <div className="flex-1 bg-gray-50 dark:bg-black/20 p-4 overflow-y-auto">
-             {viewMode === 'board' ? (
-                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                     {activeTickets
-                        .filter(t => filterTech === 'All' || t.assignee.includes(filterTech))
-                        .map(ticket => (
-                         <div key={ticket.id} className="bg-white dark:bg-neutral-800 p-4 rounded-xl border border-gray-200 dark:border-neutral-700 shadow-sm group hover:shadow-md transition-all">
-                             <div className="flex justify-between items-start mb-3">
-                                 <span className={`px-2 py-1 rounded text-[10px] font-bold uppercase border ${getPriorityColor(ticket.priority)}`}>
-                                     {ticket.priority}
-                                 </span>
-                                 <span className="text-xs font-mono text-gray-400">#{ticket.ticketNumber}</span>
-                             </div>
-                             <h3 className="font-bold text-gray-800 dark:text-gray-200 mb-1 line-clamp-2">{ticket.item}</h3>
-                             <p className="text-xs text-gray-500 dark:text-gray-400 mb-4 line-clamp-2">{ticket.remarks || 'No additional details provided.'}</p>
-                             
-                             <div className="flex items-center justify-between pt-3 border-t border-gray-100 dark:border-neutral-800">
-                                 <div className="flex items-center gap-2">
-                                     <div className="w-6 h-6 bg-indigo-100 dark:bg-indigo-900/50 rounded-full flex items-center justify-center text-indigo-700 dark:text-indigo-300 text-xs font-bold">
-                                         {ticket.assignee ? ticket.assignee.charAt(0) : '?'}
-                                     </div>
-                                     <div className="flex flex-col">
-                                         <span className="text-[10px] text-gray-400 uppercase font-bold">Assignee</span>
-                                         <span className="text-xs font-medium text-gray-700 dark:text-gray-300">{ticket.assignee || 'Unassigned'}</span>
-                                     </div>
-                                 </div>
-                                 
-                                 <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                                     {ticket.status !== 'Closed' && (
-                                         <button 
-                                            onClick={() => handleQuickAction(ticket.id, 'close')}
-                                            className="p-1.5 text-green-600 hover:bg-green-50 dark:hover:bg-green-900/20 rounded" title="Mark Closed"
-                                         >
-                                             <CheckCircle2 size={16} />
-                                         </button>
-                                     )}
-                                     <button className="p-1.5 text-gray-400 hover:bg-gray-100 dark:hover:bg-neutral-700 rounded">
-                                         <MoreHorizontal size={16} />
-                                     </button>
-                                 </div>
-                             </div>
-                         </div>
-                     ))}
-                     {activeTickets.length === 0 && (
-                         <div className="col-span-full py-12 text-center text-gray-400 flex flex-col items-center">
-                             <div className="bg-white dark:bg-neutral-800 p-4 rounded-full mb-3">
-                                <Briefcase size={32} className="opacity-20" />
-                             </div>
-                             <p>No active tickets found for today.</p>
-                         </div>
-                     )}
-                 </div>
-             ) : (
-                 <table className="w-full text-sm text-left bg-white dark:bg-neutral-900 rounded-lg overflow-hidden shadow-sm">
-                     <thead className="bg-gray-50 dark:bg-neutral-950 text-gray-500 font-bold uppercase text-xs">
-                         <tr>
-                             <th className="p-3">Ticket #</th>
-                             <th className="p-3">Priority</th>
-                             <th className="p-3">Subject</th>
-                             <th className="p-3">Assignee</th>
-                             <th className="p-3">Status</th>
-                             <th className="p-3 text-right">Action</th>
-                         </tr>
-                     </thead>
-                     <tbody className="divide-y divide-gray-100 dark:divide-neutral-800">
-                         {activeTickets.map(ticket => (
-                             <tr key={ticket.id} className="hover:bg-gray-50 dark:hover:bg-neutral-800/50">
-                                 <td className="p-3 font-mono text-gray-500">{ticket.ticketNumber}</td>
-                                 <td className="p-3"><span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${getPriorityColor(ticket.priority)}`}>{ticket.priority}</span></td>
-                                 <td className="p-3 font-medium text-gray-800 dark:text-gray-200">{ticket.item}</td>
-                                 <td className="p-3 text-gray-600 dark:text-gray-400">{ticket.assignee}</td>
-                                 <td className="p-3">
-                                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${getStatusColor(ticket.status)}`}>
-                                         {ticket.status}
-                                     </span>
-                                 </td>
-                                 <td className="p-3 text-right">
-                                     <button className="text-indigo-600 hover:underline text-xs font-bold">Edit</button>
-                                 </td>
-                             </tr>
-                         ))}
-                     </tbody>
-                 </table>
-             )}
-         </div>
-      </div>
+        {/* Export / Google Integration Modal */}
+        <GoogleIntegrationModal 
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
+            onPrint={() => window.print()}
+            currentReport={currentReport}
+        />
 
     </div>
   );

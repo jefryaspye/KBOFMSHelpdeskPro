@@ -13,6 +13,29 @@ const getApiKey = async (): Promise<string | undefined> => {
   return process.env.API_KEY;
 };
 
+// --- Helper: Format Grounding Sources ---
+const appendGroundingSources = (response: any): string => {
+  let text = response.text || "";
+  const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
+  
+  if (chunks && chunks.length > 0) {
+    const uniqueLinks = new Map();
+    chunks.forEach((c: any) => {
+      if (c.web?.uri && c.web?.title) {
+        uniqueLinks.set(c.web.uri, c.web.title);
+      }
+    });
+
+    if (uniqueLinks.size > 0) {
+      text += "\n\n---\n**Online References & Sources:**\n";
+      uniqueLinks.forEach((title, uri) => {
+        text += `- [${title}](${uri})\n`;
+      });
+    }
+  }
+  return text;
+};
+
 // --- APP KNOWLEDGE BASE (The Manual) ---
 const APP_MANUAL = `
 **Application Name:** Helpdesk Daily Report Pro
@@ -73,12 +96,18 @@ export const analyzeReport = async (data: ReportData): Promise<string> => {
       **Report Data (JSON):**
       ${JSON.stringify(data, null, 2)}
       
+      **Online Intelligence Instructions:**
+      You have access to Google Search.
+      1. If there are "Network", "ISP", or "Vendor" related tickets (e.g. Microsoft, AWS, Unifi), SEARCH ONLINE to see if there were reported outages in the region on ${data.date}. Mention this context if found.
+      2. If there are specific error codes or security threats mentioned, briefly verify their severity online.
+
       Please provide a professional summary report in Markdown format that includes:
       1. **Executive Summary**: A brief overview of the performance on ${data.date}.
-      2. **Key Metrics**: Total tickets closed, pending, and total work hours logged.
-      3. **Technician Performance**: Highlight who has the highest workload or completed the most tasks.
-      4. **Critical Issues**: Identify any tickets with 'Critical' or 'High' priority, long "Ticket Age Hours", or high priority (Escalation).
-      5. **Recommendations**: Suggest actions for the "Pending" or "On-Hold" tickets.
+      2. **External Context**: (Only if relevant) Mention if external outages (verified via Search) impacted the helpdesk today.
+      3. **Key Metrics**: Total tickets closed, pending, and total work hours logged.
+      4. **Technician Performance**: Highlight who has the highest workload or completed the most tasks.
+      5. **Critical Issues**: Identify any tickets with 'Critical' or 'High' priority, long "Ticket Age Hours", or high priority (Escalation).
+      6. **Recommendations**: Suggest actions for the "Pending" or "On-Hold" tickets.
 
       Keep it concise, professional, and formatted for easy reading.
     `;
@@ -86,9 +115,12 @@ export const analyzeReport = async (data: ReportData): Promise<string> => {
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }], // Enable Auto Learn / Grounding
+      }
     });
 
-    return response.text || "No analysis generated.";
+    return appendGroundingSources(response);
   } catch (error) {
     console.error("Gemini Analysis Error:", error);
     return "An error occurred while analyzing the report with Gemini.";
@@ -361,29 +393,95 @@ export const queryHelpdeskData = async (query: string, dataContext: any): Promis
     const prompt = `
       You are the AI Data Analyst for Helpdesk Pro.
       
+      **Capabilities:**
+      1. **Internal Data:** Analyze the provided Helpdesk Reports JSON below.
+      2. **Auto Learn Online:** You have access to Google Search. Use it to find technical solutions, latest industry standards (ISO/OSHA), or verify vendor outages if the user's question requires external knowledge not found in the JSON.
+
       **Data Context (Helpdesk Reports):**
       ${JSON.stringify(dataContext)}
 
       **User Question:** "${query}"
 
       **Instructions:**
-      1. Answer the user's question specifically based on the provided data.
-      2. If the answer requires calculation (e.g., total tickets), perform it accurately.
-      3. If the answer is not in the data, clearly state that you don't have that information.
-      4. Format your response with Markdown (bold, lists, tables) for readability.
-      5. Keep the tone professional and helpful.
+      1. If the user asks about ticket stats (counts, names, dates), primarily use the Internal Data.
+      2. If the user asks a technical question (e.g. "How to fix error X", "Latest standard for electrical safety"), use Google Search.
+      3. If the answer requires calculation, perform it accurately.
+      4. Format your response with Markdown (bold, lists, tables).
+      5. If you use Google Search to find a solution, mention it in the response.
     `;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }], // Enable Search Grounding
+      }
     });
 
-    return response.text || "No response generated.";
+    return appendGroundingSources(response);
 
   } catch (error) {
     console.error("Gemini Query Error:", error);
     return "Error processing your query.";
+  }
+};
+
+export const suggestTicketAssignment = async (
+  ticket: { item: string; category: string; priority: string; description: string },
+  technicians: { name: string; load: number; }[]
+): Promise<{ assignee: string; reasoning: string } | null> => {
+  try {
+    const apiKey = await getApiKey();
+    if (!apiKey) return null;
+
+    const ai = new GoogleGenAI({ apiKey });
+
+    const schema: Schema = {
+      type: Type.OBJECT,
+      properties: {
+        assignee: { type: Type.STRING, description: "The exact name of the selected technician." },
+        reasoning: { type: Type.STRING, description: "A short explanation (1 sentence) for this assignment." },
+      },
+      required: ["assignee", "reasoning"]
+    };
+
+    const prompt = `
+      You are a Helpdesk Dispatcher. Assign this ticket to the most suitable technician.
+      
+      **New Ticket:**
+      - Subject: ${ticket.item}
+      - Category: ${ticket.category}
+      - Priority: ${ticket.priority}
+      - Details: ${ticket.description}
+
+      **Current Team Workload (Active Tickets):**
+      ${JSON.stringify(technicians)}
+
+      **Rules:**
+      1. Prefer technicians with lower workload (load).
+      2. If the ticket mentions specific keywords (e.g. "Network", "Wifi"), try to assign to a technician who handles that if inferred from context (or just load balance if unknown).
+      3. If Priority is Critical, assign to the person with the lowest load immediately.
+      
+      Return the assignee name exactly as listed.
+    `;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: schema,
+      }
+    });
+
+    if (response.text) {
+      return JSON.parse(response.text);
+    }
+    return null;
+
+  } catch (error) {
+    console.error("AI Assignment Error:", error);
+    return null;
   }
 };
 
