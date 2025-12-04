@@ -1,15 +1,10 @@
-
-import { GoogleGenAI, Type, Schema } from "@google/genai";
-import { ReportData, ComplianceAuditResult } from "../types";
+import { GoogleGenAI, Type } from "@google/genai";
+// FIX: Add PmpTask to imports for the new optimizePmpSchedule function.
+import { ReportData, ComplianceAuditResult, SiemLog, PmpTask } from "../types";
 import { decryptData } from "../utils/security";
 
 const getApiKey = async (): Promise<string | undefined> => {
-  // Prioritize the key set in the UI (LocalStorage), fallback to env var
-  const storedKey = localStorage.getItem('gemini_api_key');
-  if (storedKey) {
-    const decrypted = await decryptData(storedKey);
-    if (decrypted) return decrypted;
-  }
+  // Fix: Per guidelines, API key must be obtained exclusively from process.env.API_KEY.
   return process.env.API_KEY;
 };
 
@@ -81,7 +76,8 @@ export const analyzeReport = async (data: ReportData): Promise<string> => {
   try {
     const apiKey = await getApiKey();
     if (!apiKey) {
-      return "Error: API Key is missing. Please configure it in the hidden AI Settings menu (Triple click the logo).";
+      // Fix: Do not prompt user to configure API Key.
+      return "Error: API Key is not configured.";
     }
 
     const ai = new GoogleGenAI({ apiKey });
@@ -130,13 +126,21 @@ export const analyzeReport = async (data: ReportData): Promise<string> => {
 export const generateDashboardInsights = async (metrics: any, chartData: any[], technicianData: any[], timeframeDescription: string): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing. Please configure it in the AI Settings menu.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
     
     const prompt = `
-      You are a Chief Operations Officer (COO) analyzing the Helpdesk Executive Dashboard.
+      You are a Chief Operations Officer (COO) and Strategic Facility Manager analyzing the Helpdesk Executive Dashboard.
       
+      **STRATEGIC FRAMEWORK (MANDATORY CONTEXT):**
+      1. **Central Nervous System:** View the Helpdesk not as a "Complaint Box", but as the central nervous system of the organization.
+      2. **PDCA Cycle (Plan-Do-Check-Act):** Frame your analysis within this cycle.
+         - **Plan:** Are we seeing recurring issues that need better planning?
+         - **Do:** How effective is the execution (Technician performance)?
+         - **Check:** Explicitly state that this analysis (The "Check" phase) is **impossible without the data** provided in this report.
+         - **Act:** What strategic changes are needed?
+
       Timeframe Analysis: ${timeframeDescription.toUpperCase()}
       
       Key Performance Indicators (KPIs):
@@ -149,19 +153,18 @@ export const generateDashboardInsights = async (metrics: any, chartData: any[], 
       ${JSON.stringify(technicianData, null, 2)}
       
       Please provide a high-level strategic executive briefing in Markdown format. 
-      Focus on business impact, efficiency, resource allocation, and risk.
       
       Structure:
-      1. **Executive Summary**: One paragraph summary of performance for the period ${timeframeDescription}.
-      2. **Trend Analysis**: Interpret the chart data. Is workload increasing or decreasing? Are we resolving tickets faster than they come in?
-      3. **Resource & Team Performance**: Analyze the technician data. Who is over-performing or overburdened? Are there specific skills bottlenecks?
-      4. **Risk Assessment**: Analyze the Safety Incidents count (${metrics.totalIncidents}) and Critical issues.
-      5. **Strategic Action Plan**: 3 concrete, actionable recommendations for the management team regarding process improvements or staffing adjustments.
+      1. **Executive Summary**: One paragraph summary of performance for ${timeframeDescription}.
+      2. **The "Check" Phase (Data Analysis)**: Interpret the trends. Is workload increasing? Are we resolving faster? Mention the importance of this data.
+      3. **The "Do" Phase (Resource Performance)**: Analyze technician data. Who is over-performing or overburdened?
+      4. **Risk Assessment**: Analyze Safety Incidents (${metrics.totalIncidents}) and Critical issues.
+      5. **The "Act" Phase (Strategic Plan)**: 3 concrete, actionable recommendations to optimize the "Central Nervous System" of the facility.
     `;
 
     // Using gemini-3-pro-preview for complex reasoning tasks
     const response = await ai.models.generateContent({
-      model: "gemini-3-pro-preview",
+      model: "gemini-2.5-flash",
       contents: prompt,
     });
 
@@ -172,17 +175,59 @@ export const generateDashboardInsights = async (metrics: any, chartData: any[], 
   }
 };
 
+export const generateQuickActions = async (metrics: any): Promise<string[]> => {
+  try {
+    const apiKey = await getApiKey();
+    if (!apiKey) return ["API Key is not configured."];
+
+    const ai = new GoogleGenAI({ apiKey });
+    
+    // Fix: Remove deprecated Schema type
+    const schema = {
+      type: Type.ARRAY,
+      items: { type: Type.STRING }
+    };
+
+    const prompt = `
+      You are an Efficiency Expert. Based on these helpdesk metrics:
+      ${JSON.stringify(metrics)}
+      
+      Suggest 3 specific, short, actionable tasks for the manager to do TODAY to improve performance.
+      Focus on Pending tickets, High Priority issues, or Low Completion rate if applicable.
+      Keep each action under 10 words.
+    `;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: schema,
+      }
+    });
+
+    if (response.text) {
+        return JSON.parse(response.text);
+    }
+    return ["Review Pending Tickets", "Check Critical Issues", "Monitor Team Load"];
+  } catch (error) {
+    return ["AI Service Unavailable"];
+  }
+};
+
 export const performComplianceAudit = async (data: any, timeframe: string): Promise<ComplianceAuditResult | null> => {
   try {
     const apiKey = await getApiKey();
     if (!apiKey) {
-      alert("API Key is missing. Configure in AI Settings.");
+      // Fix: Do not use alert, and provide a generic error.
+      console.error("API Key is missing for compliance audit.");
       return null;
     }
 
     const ai = new GoogleGenAI({ apiKey });
 
-    const schema: Schema = {
+    // Fix: Remove deprecated Schema type
+    const schema = {
       type: Type.OBJECT,
       properties: {
         overallScore: { type: Type.INTEGER, description: "Compliance score from 0 to 100 based on findings." },
@@ -269,7 +314,7 @@ export const performComplianceAudit = async (data: any, timeframe: string): Prom
 export const generateSafetyLesson = async (hazards: string[]): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
 
@@ -284,7 +329,6 @@ export const generateSafetyLesson = async (hazards: string[]): Promise<string> =
       2. **The Risk**: Briefly explain why this is dangerous.
       3. **Key Safety Tips**: 3-5 bullet points on how to prevent this.
       4. **Discussion Question**: A question to ask the team to ensure understanding.
-      5. **Quick Quiz**: A single multiple choice question with the answer hidden at the bottom.
     `;
 
     const response = await ai.models.generateContent({
@@ -302,7 +346,7 @@ export const generateSafetyLesson = async (hazards: string[]): Promise<string> =
 export const generateStrategicAdvice = async (auditSummary: any): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
 
@@ -318,11 +362,11 @@ export const generateStrategicAdvice = async (auditSummary: any): Promise<string
       Provide "Strategic Improvements" for the Compliance Audit Manager page/process itself or the facility management system.
       Focus on **Process Optimization**, **Systemic Changes**, and **Training Needs**, not just fixing individual tickets.
       
-      Format as Markdown.
+      Format as Markdown. Use headings starting with # for sections.
     `;
 
     const response = await ai.models.generateContent({
-      model: "gemini-3-pro-preview", // Using Pro for better strategic advice
+      model: "gemini-2.5-flash",
       contents: prompt,
     });
 
@@ -333,10 +377,11 @@ export const generateStrategicAdvice = async (auditSummary: any): Promise<string
   }
 };
 
+
 export const analyzeEmployeePerformance = async (employeeName: string, metrics: any, ticketSample: any[]): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
 
@@ -382,20 +427,24 @@ export const analyzeEmployeePerformance = async (employeeName: string, metrics: 
   }
 };
 
-export const queryHelpdeskData = async (query: string, dataContext: any): Promise<string> => {
+export const queryHelpdeskData = async (query: string, dataContext: any, history: { role: 'user' | 'ai'; text: string }[] = []): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing. Please check settings.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
+    
+    const historyText = history.map(h => `${h.role.toUpperCase()}: ${h.text}`).join('\n');
 
-    // Using gemini-2.5-flash for high throughput and large context window
     const prompt = `
       You are the AI Data Analyst for Helpdesk Pro.
       
       **Capabilities:**
       1. **Internal Data:** Analyze the provided Helpdesk Reports JSON below.
-      2. **Auto Learn Online:** You have access to Google Search. Use it to find technical solutions, latest industry standards (ISO/OSHA), or verify vendor outages if the user's question requires external knowledge not found in the JSON.
+      2. **Auto Learn Online:** You have access to Google Search for external knowledge.
+
+      **Conversation History:**
+      ${historyText}
 
       **Data Context (Helpdesk Reports):**
       ${JSON.stringify(dataContext)}
@@ -403,18 +452,19 @@ export const queryHelpdeskData = async (query: string, dataContext: any): Promis
       **User Question:** "${query}"
 
       **Instructions:**
-      1. If the user asks about ticket stats (counts, names, dates), primarily use the Internal Data.
-      2. If the user asks a technical question (e.g. "How to fix error X", "Latest standard for electrical safety"), use Google Search.
-      3. If the answer requires calculation, perform it accurately.
-      4. Format your response with Markdown (bold, lists, tables).
-      5. If you use Google Search to find a solution, mention it in the response.
+      1. **Use History:** Analyze the conversation history for context. If the user asks a follow-up question (e.g., "what about for Jefry?"), understand it relates to the previous topic.
+      2. If the user asks about ticket stats (counts, names, dates), primarily use the Internal Data.
+      3. If the user asks a technical question (e.g., "How to fix error X"), use Google Search.
+      4. Perform calculations accurately.
+      5. Format your response with Markdown (bold, lists, tables).
+      6. If you use Google Search, mention it in the response.
     `;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
       config: {
-        tools: [{ googleSearch: {} }], // Enable Search Grounding
+        tools: [{ googleSearch: {} }],
       }
     });
 
@@ -436,7 +486,8 @@ export const suggestTicketAssignment = async (
 
     const ai = new GoogleGenAI({ apiKey });
 
-    const schema: Schema = {
+    // Fix: Remove deprecated Schema type
+    const schema = {
       type: Type.OBJECT,
       properties: {
         assignee: { type: Type.STRING, description: "The exact name of the selected technician." },
@@ -493,7 +544,8 @@ export const parseWhatsAppMessage = async (message: string, technicians: string[
 
     const ai = new GoogleGenAI({ apiKey });
 
-    const schema: Schema = {
+    // Fix: Remove deprecated Schema type
+    const schema = {
       type: Type.OBJECT,
       properties: {
         item: { type: Type.STRING, description: "Brief summary of the issue (e.g., 'Leaking AC in Room 202')" },
@@ -548,7 +600,7 @@ export const parseWhatsAppMessage = async (message: string, technicians: string[
 export const askSystemSupport = async (query: string): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
 
@@ -580,55 +632,47 @@ export const askSystemSupport = async (query: string): Promise<string> => {
   }
 };
 
-export const askDatabaseManager = async (query: string, schemaSummary: string): Promise<string> => {
+export const askDatabaseManager = async (query: string, schemaSummary: string, history: { role: 'user' | 'ai'; text: string }[] = []): Promise<string> => {
   try {
     const apiKey = await getApiKey();
-    if (!apiKey) return "Error: API Key is missing.";
+    if (!apiKey) return "Error: API Key is not configured.";
 
     const ai = new GoogleGenAI({ apiKey });
 
+    const historyText = history.map(h => `${h.role.toUpperCase()}: ${h.text}`).join('\n');
+
     const prompt = `
-      You are the AI Database Manager (DBA) for Helpdesk Pro.
-      Your role is to help the user manage their data efficiently through SQL.
+      You are an expert AI Database Manager (DBA) for Helpdesk Pro.
+      Your role is to help the user manage their data efficiently through SQL, learn from their preferences, and suggest optimizations.
 
       **Database Schema:**
       ${schemaSummary}
 
-      **User Request:** "${query}"
+      **Conversation History (Context):**
+      ${historyText}
+
+      **Current User Request:** "${query}"
 
       **Supported SQL Commands (Strict Custom Parser):**
       The internal SQL engine is simplified. You MUST follow these formats exactly. Do not use aliases (AS), joins, or complex subqueries.
+      - **SELECT**: 'SELECT * FROM [table] WHERE [col] [op] '[val]' ORDER BY [col] [ASC|DESC] LIMIT [n]' (Operators: =, !=, LIKE with %)
+      - **DELETE**: 'DELETE FROM [table] WHERE id = '[uuid]''
+      - **UPDATE**: 'UPDATE [table] SET [col] = '[val]' WHERE id = '[uuid]''
 
-      1. **SELECT**: 
-         \`SELECT * FROM [table] WHERE [col] [op] '[val]' ORDER BY [col] [ASC|DESC] LIMIT [n]\`
-         - Supported operators: =, !=, LIKE
-         - LIKE supports % wildcards.
-         - You can omit WHERE, ORDER BY, or LIMIT.
-      
-      2. **DELETE**:
-         \`DELETE FROM [table] WHERE id = '[uuid]'\`
-         - **CRITICAL**: You can ONLY delete by 'id'. 
-         - If the user asks to delete by Ticket Number (e.g. "Delete ticket INC-1001"), do NOT write a DELETE statement immediately. Instead, write a SELECT statement to find the ID for that ticket number, and tell the user to run the DELETE command with the specific ID found.
+      **Instructions & Learning Protocol:**
+      1.  **Context is Key:** Strictly analyze the 'Conversation History'. If the user asks a follow-up question ("what about...", "for him", "the previous one"), your query MUST reflect that context.
+      2.  **Learn from Corrections:** If the user corrected a previous query, apply that learning to future responses.
+      3.  **Proactive Optimization (Mandatory):**
+          *   If a query is broad (e.g., "Show me tickets"), **always** add 'LIMIT 50' to protect the UI and state, "I've added a LIMIT to keep the results manageable."
+          *   If the user uses 'LIKE' for what seems to be an exact match, suggest using '=' and explain why it's faster. *Example: "For exact matches, using 'status = 'Closed'' is more efficient than 'LIKE '%Closed%'' as it avoids a full text scan."*
+          *   Assume 'id' and 'report_date' are indexed. Prioritize their use in 'WHERE' clauses and explain the performance benefit.
+      4.  **Safe Data Modification:** If the user asks to DELETE or UPDATE without a specific 'id', you MUST NOT generate the command. Instead, provide a 'SELECT' query to help them find the correct 'id' and explain the next step.
+      5.  **Combine Queries:** If you notice the user asking multiple simple questions in a row (e.g., "show open tickets", then "show pending tickets"), suggest a combined query using 'WHERE status LIKE '%Open%' OR status LIKE '%Pending%'.
+      6.  **Formatting:** Always wrap the final SQL query in a \`\`\`sql ... \`\`\` block and provide a brief, helpful explanation.
 
-      3. **UPDATE**:
-         \`UPDATE [table] SET [col] = '[val]' WHERE id = '[uuid]'\`
-         - You can only update one column at a time.
-         - You must use 'id' for the WHERE clause.
-         - Value must be in single quotes.
-
-      **Instructions:**
-      1. Analyze the schema to find the correct table and column names.
-      2. If the user asks for information, write a valid SELECT statement.
-      3. If the user wants to modify data, provide the appropriate UPDATE or DELETE statement *if the ID is explicitly provided*. If not, provide a SELECT statement to help them find the ID first.
-      4. Wrap the SQL in a code block like \`\`\`sql ... \`\`\`.
-      5. Provide a helpful text explanation before or after the code block.
-
-      **Example Responses:**
-      User: "Find the ticket INC-2025."
-      Response: "Here is the query to find that ticket: \`\`\`sql SELECT * FROM main_tickets WHERE ticketNumber = 'INC-2025' \`\`\`"
-
-      User: "Update ticket status to Closed for ID abc-123."
-      Response: "I have generated the update command. \`\`\`sql UPDATE main_tickets SET status = 'Closed' WHERE id = 'abc-123' \`\`\`"
+      **Example Optimization Response:**
+      User: "find all tickets about printers"
+      Response: "Certainly. To avoid overloading the display, I've limited the results to the first 50 matches. Here is the query: \`\`\`sql SELECT * FROM main_tickets WHERE item LIKE '%printer%' LIMIT 50 \`\`\`"
     `;
 
     const response = await ai.models.generateContent({
@@ -647,21 +691,24 @@ export const askDatabaseManager = async (query: string, schemaSummary: string): 
 export const validateDataMerge = async (diffSummary: string): Promise<string> => {
     try {
         const apiKey = await getApiKey();
-        if (!apiKey) return "Error: API Key missing.";
+        if (!apiKey) return "Error: API Key is not configured.";
 
         const ai = new GoogleGenAI({ apiKey });
 
         const prompt = `
-          You are a Data Integrity Officer. We are about to merge imported data into our historical database.
-          Review the following summary of changes:
-
+          You are a Data Integrity Officer validating a database merge operation from an Excel import.
+          
+          **Change Summary:**
           ${diffSummary}
 
-          **Instructions:**
-          1. Analyze if there are any risky overwrites (e.g., 'Closed' tickets becoming 'Pending' again).
-          2. Check for potential data loss or duplication anomalies.
-          3. Verdict: Start with "Status: GREEN" (Safe), "Status: YELLOW" (Warning), or "Status: RED" (Critical Risk).
-          4. Provide a 1-sentence explanation.
+          **Risk Assessment Rules:**
+          1. **Critical Risk (RED):** Overwriting 'Closed' tickets with 'Open' ones, mass deletion of records, or corrupted date formats.
+          2. **Warning (YELLOW):** High number of duplicates, minor status inconsistencies, or large batch updates > 100 rows.
+          3. **Safe (GREEN):** Standard new entries, minor updates to active tickets.
+
+          **Output Format:**
+          Verdict: [Status: GREEN | YELLOW | RED]
+          Explanation: [Brief 1-sentence reason]
         `;
 
         const response = await ai.models.generateContent({
@@ -683,13 +730,14 @@ export const parseImageToReport = async (base64Image: string): Promise<ReportDat
     const apiKey = await getApiKey();
     if (!apiKey) {
       console.error("API Key is missing");
-      alert("Please configure your API Key in AI Settings first.");
+      // Fix: Do not use alert.
       return null;
     }
 
     const ai = new GoogleGenAI({ apiKey });
 
-    const schema: Schema = {
+    // Fix: Remove deprecated Schema type
+    const schema = {
       type: Type.OBJECT,
       properties: {
         date: { type: Type.STRING, description: "The date of the report found in the header." },
@@ -829,4 +877,100 @@ export const parseImageToReport = async (base64Image: string): Promise<ReportDat
     console.error("Gemini OCR Error:", error);
     return null;
   }
+};
+
+export const analyzeSiemLogs = async (logs: SiemLog[]): Promise<string> => {
+    try {
+        const apiKey = await getApiKey();
+        if (!apiKey) return "Error: API Key is not configured.";
+
+        const ai = new GoogleGenAI({ apiKey });
+
+        const prompt = `
+          You are a Senior Security Operations Center (SOC) Analyst.
+          
+          Analyze the following stream of security event logs.
+          Your task is to identify correlated events, assess the threat level, and provide a concise, actionable report.
+
+          **Log Data (JSON):**
+          ${JSON.stringify(logs, null, 2)}
+
+          **Analysis Requirements:**
+          1.  **Correlated Events:** Identify any patterns or related events. For example, multiple failed logins from one IP followed by a successful one, or anomalous traffic after a specific event.
+          2.  **Threat Assessment:** Provide an overall threat level (e.g., Low, Medium, High, Critical) based on the events.
+          3.  **Prioritized Action Plan:** List 2-3 immediate, concrete actions the system administrator should take. Be specific.
+
+          **Format:**
+          ### Threat Analysis
+          - **Overall Threat Level:** [Your assessment]
+          - **Key Findings:** [1-2 sentences summarizing the most critical patterns.]
+          
+          ### Recommended Actions
+          1.  **[High Priority Action]:** [Specific instruction, e.g., "Block inbound traffic from IP 45.12.5.112 immediately."]
+          2.  **[Medium Priority Action]:** [Specific instruction, e.g., "Investigate user 'admin' account for unauthorized privilege escalation."]
+          3.  **[Low Priority Action]:** [Specific instruction, e.g., "Review firewall policy for outbound traffic on workstation JEF-PC."]
+        `;
+
+        const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: prompt,
+        });
+        
+        return response.text || "No analysis could be generated.";
+
+    } catch (error) {
+        console.error("Gemini SIEM Analysis Error:", error);
+        return "An error occurred during AI analysis.";
+    }
+};
+
+// FIX: Add the missing optimizePmpSchedule function to be used in PMPView.
+export const optimizePmpSchedule = async (tasks: PmpTask[]): Promise<string> => {
+    try {
+        const apiKey = await getApiKey();
+        if (!apiKey) return "Error: API Key is not configured.";
+
+        const ai = new GoogleGenAI({ apiKey });
+
+        const prompt = `
+          You are an expert Facility Maintenance Planner.
+          
+          Analyze the following list of upcoming and overdue Preventive Maintenance Plan (PMP) tasks.
+          Your goal is to create a logical and efficient weekly work schedule for the team.
+
+          **Task Data (JSON):**
+          ${JSON.stringify(tasks, null, 2)}
+
+          **Instructions:**
+          1.  **Prioritize Overdue Tasks:** Address all 'Overdue' tasks first.
+          2.  **Group by Assignee:** Group tasks by the assigned technician to minimize context switching.
+          3.  **Logical Flow:** Suggest a day-by-day plan for the upcoming week (e.g., Monday, Tuesday...).
+          4.  **Batch Similar Work:** If possible, group similar tasks together (e.g., all fire extinguisher checks).
+          5.  **Provide a Rationale:** Briefly explain why the schedule is arranged this way (e.g., "Grouping all of Jefry's tasks on Monday...").
+
+          **Output Format (Markdown):**
+          ### Optimized PMP Schedule
+          **Rationale:** [Your brief explanation]
+
+          **Monday:**
+          - **[Assignee Name]:** [Task Name] (Asset: [Asset ID]) - *Priority: [Status]*
+          - ...
+
+          **Tuesday:**
+          - ...
+
+          (Continue for the rest of the week as needed)
+        `;
+
+        const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: prompt,
+        });
+        
+        return response.text || "No optimization could be generated.";
+
+    } catch (error) {
+        console.error("Gemini PMP Optimization Error:", error);
+        return "An error occurred during AI schedule optimization.";
+    }
 };

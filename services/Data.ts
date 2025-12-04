@@ -1,207 +1,157 @@
+
 import * as XLSX from 'xlsx';
-import { ReportData, MainTicket, CollabTicket, PendingTicket, UpcomingProject, TechTeamMetric } from '../types';
+import { ReportData } from '../types';
 import { SEED_DATA } from './seedData';
 
 export const DATA_VERSION = '1.0.0';
-
-const BATCH_SIZE = 100;
+const STORAGE_KEY = 'helpdesk_reports_data';
 
 const generateId = () => Math.random().toString(36).substring(2, 9);
 
-const toDisplayDate = (isoDate: string) => {
-    if (!isoDate) return '';
-    const parts = isoDate.split('-');
-    if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
-    return isoDate;
+// --- Persistence Layer ---
+
+export const savePersistedData = (data: Record<string, ReportData>) => {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch (e) {
+        console.error("Failed to save data to persistent storage:", e);
+    }
 };
 
-// Helper to convert JS Date, Excel serial, or String to YYYY-MM-DD
-const parseExcelDate = (dateVal: any): string | null => {
+export const loadPersistedData = (): Record<string, ReportData> => {
+    let data: Record<string, ReportData> = {};
+    try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+            data = JSON.parse(saved);
+        } else {
+            // Fallback to Seed Data if storage is clean
+            data = { ...SEED_DATA };
+        }
+
+        // --- Data Migration / Cleanup Rules ---
+        // Ensure strictly requested dates are removed on load
+        const datesToRemove = ['2025-11-24', '2025-11-25', '2025-11-26'];
+        let hasChanges = false;
+        datesToRemove.forEach(date => {
+            if (data[date]) {
+                delete data[date];
+                hasChanges = true;
+            }
+        });
+
+        // Auto-save cleaned data back to storage
+        if (hasChanges) {
+            savePersistedData(data);
+        }
+
+    } catch (e) {
+        console.error("Failed to load persistent data:", e);
+        data = { ...SEED_DATA };
+    }
+    return data;
+};
+
+// Legacy accessor - now redirects to persistent storage
+export const getMockReports = () => loadPersistedData();
+
+// --- Export / Import Utilities ---
+
+export const getSampleCSV = () => {
+    const header = "Ticket IDs Sequence,Priority,Subject,Assigned to,Customer,Activities,SLA Deadline,Kanban State,Stage,Duration,Created By,Ticket Age Hours";
+    const row1 = "1001,Medium,Printer Issue,Jefry,Helpdesk,Replaced toner,10/10/2025 14:00,In progress,Closed,30 Minutes,System,0.5";
+    const row2 = "1002,High,Server Down,Ariff Nordin,IT,Check logs,10/10/2025 15:00,New,Open,2 Hours,Admin,2";
+    const row3 = "1003,Medium,Hardware Check,Syawal,Facilities,Check stock,10/10/2025 16:00,On Hold,Open,1 Hour,Admin,1.5";
+    return `${header}\n${row1}\n${row2}\n${row3}`;
+};
+
+export const parseExcelDate = (dateVal: any): string | null => {
     if (!dateVal) return null;
     let date: Date | null = null;
 
     if (dateVal instanceof Date) {
       date = dateVal;
     } else if (typeof dateVal === 'number') {
-      // Excel serial date (approximate)
-      date = new Date((dateVal - (25567 + 2)) * 86400 * 1000);
+      // Excel serial date (days since 1900-01-01)
+      // Subtract 25569 to adjust for Unix epoch (1970-01-01)
+      date = new Date(Math.round((dateVal - 25569) * 86400 * 1000));
     } else if (typeof dateVal === 'string') {
-        const trimmed = dateVal.trim();
-        
-        // 1. Handle DD/MM/YYYY HH:MM:SS
-        const dmyTimeMatch = trimmed.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})/);
-        
-        // 2. Handle DD-Mon-YYYY
-        const dMonYMatch = trimmed.match(/^(\d{1,2})[\s-]([a-zA-Z]{3})[\s-](\d{4})/);
-
-        // 3. Handle YYYY-MM-DD
-        const isoMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-
-        if (dmyTimeMatch) {
-            const [_, d, m, y] = dmyTimeMatch;
-            date = new Date(`${y}-${m}-${d}`);
-        } else if (dMonYMatch) {
-            date = new Date(dateVal);
-        } else if (isoMatch) {
-             const [_, y, m, d] = isoMatch;
-             date = new Date(`${y}-${m}-${d}`);
-        } else {
-            const d = new Date(dateVal);
-            if (!isNaN(d.getTime())) date = d;
-        }
+      const d = new Date(dateVal);
+      if (!isNaN(d.getTime())) date = d;
     }
 
-    if (!date || isNaN(date.getTime())) return null;
-    try {
-      return date.toISOString().split('T')[0];
-    } catch (e) {
-      return null;
+    if (date && !isNaN(date.getTime())) {
+        return date.toISOString().split('T')[0]; // YYYY-MM-DD
     }
-};
-
-export const readExcelFile = (data: ArrayBuffer) => {
-  const workbook = XLSX.read(data, { type: 'array' });
-  const firstSheetName = workbook.SheetNames[0];
-  const worksheet = workbook.Sheets[firstSheetName];
-  const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
-  
-  if (jsonData.length === 0) return { headers: [], rawData: [] };
-
-  const headers = jsonData[0] as string[];
-  const rawData = XLSX.utils.sheet_to_json(worksheet);
-  
-  return { headers, rawData };
-};
-
-export const guessColumnMapping = (header: string): string | null => {
-    const h = header.toLowerCase();
-    if (h.includes('date') || h.includes('deadline')) return 'date';
-    if (h.includes('item') || h.includes('subject') || h.includes('description')) return 'item';
-    if (h.includes('ticket') || h.includes('ref') || h.includes('no')) return 'ticketNumber';
-    if (h.includes('status') || h.includes('kanban') || h.includes('stage')) return 'status';
-    if (h.includes('priority')) return 'priority';
-    if (h.includes('assign') || h.includes('tech')) return 'assignee';
-    if (h.includes('creat')) return 'createdBy';
-    if (h.includes('duration') || h.includes('time')) return 'duration';
-    if (h.includes('team') || h.includes('customer')) return 'team';
-    if (h.includes('remark') || h.includes('note') || h.includes('activity')) return 'remarks';
-    if (h.includes('age')) return 'ticketAgeHours';
-    if (h.includes('escalat')) return 'escalation';
-    if (h.includes('collab')) return 'collab';
-    if (h.includes('type')) return 'type';
     return null;
 };
 
-export const calculateDailyTechMetrics = (report: ReportData): TechTeamMetric[] => {
-    const techMap: Record<string, { 
-        open: number, 
-        inProgress: number, 
-        onHold: number, 
-        scheduled: number, 
-        resolved: number, 
-        closed: number,
-        totalWorkMinutes: number,
-        totalResolutionMinutes: number,
-        resolutionCount: number
-    }> = {};
-
-    const allTickets = [...report.mainTickets, ...report.collabTickets, ...report.pendingTickets, ...report.upcomingProjects];
-
-    allTickets.forEach((t: any) => {
-        let name = t.assignee ? t.assignee.trim() : 'Unassigned';
-        if (name.includes(',')) {
-            const parts = name.split(',').map((s: string) => s.trim());
-            name = parts[parts.length - 1]; 
-        }
-        name = name.replace(/['"]/g, '');
+export const readExcelFile = (data: ArrayBuffer) => {
+    try {
+        const workbook = XLSX.read(data, { type: 'array' });
         
-        if (!name || name.toLowerCase() === 'unassigned' || name === '-') return;
-
-        if (!techMap[name]) {
-            techMap[name] = { 
-                open: 0, inProgress: 0, onHold: 0, scheduled: 0, resolved: 0, closed: 0, 
-                totalWorkMinutes: 0, totalResolutionMinutes: 0, resolutionCount: 0 
-            };
+        if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+            throw new Error("Workbook is empty (no sheets found)");
         }
 
-        const status = t.status ? t.status.toLowerCase() : '';
-
-        if (status.includes('closed') || status.includes('done')) techMap[name].closed++;
-        else if (status.includes('resolved')) techMap[name].resolved++;
-        else if (status.includes('progress') || status.includes('ongoing')) techMap[name].inProgress++;
-        else if (status.includes('hold') || status.includes('pending')) techMap[name].onHold++;
-        else if (status.includes('scheduled')) techMap[name].scheduled++;
-        else techMap[name].open++;
-
-        const durationStr = t.duration ? t.duration.toLowerCase() : '';
-        let mins = 0;
-        if (durationStr.includes('minute')) {
-            mins = parseInt(durationStr.replace(/[^0-9]/g, '')) || 0;
-        } else if (durationStr.includes('hour')) {
-            mins = (parseInt(durationStr.replace(/[^0-9]/g, '')) || 0) * 60;
-        }
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[firstSheetName];
         
-        techMap[name].totalWorkMinutes += mins;
-
-        if ((status.includes('closed') || status.includes('resolved') || status.includes('done')) && mins > 0) {
-            techMap[name].totalResolutionMinutes += mins;
-            techMap[name].resolutionCount++;
-        }
-    });
-
-    return Object.keys(techMap).sort().map(name => {
-        const d = techMap[name];
-        const total = d.open + d.inProgress + d.onHold + d.scheduled + d.resolved + d.closed;
-        
-        let workStr = '-';
-        if (d.totalWorkMinutes > 0) {
-            const h = Math.floor(d.totalWorkMinutes / 60);
-            const m = d.totalWorkMinutes % 60;
-            workStr = m > 0 ? `${h}h ${m}m` : `${h} Hours`;
+        if (!worksheet) {
+             throw new Error("Worksheet content is missing");
         }
 
-        let avgResStr = '-';
-        if (d.resolutionCount > 0) {
-            const avgMins = Math.round(d.totalResolutionMinutes / d.resolutionCount);
-            const h = Math.floor(avgMins / 60);
-            const m = avgMins % 60;
-            if (h > 0) avgResStr = `${h}h ${m}m`;
-            else avgResStr = `${m}m`;
-        }
-
-        return {
-            id: generateId(),
-            name: name,
-            open: d.open > 0 ? d.open.toString() : '-',
-            inProgress: d.inProgress > 0 ? d.inProgress.toString() : '-',
-            onHold: d.onHold > 0 ? d.onHold.toString() : '-',
-            scheduled: d.scheduled > 0 ? d.scheduled.toString() : '-',
-            resolved: d.resolved > 0 ? d.resolved.toString() : '-',
-            closed: d.closed > 0 ? d.closed.toString() : '-',
-            totalTickets: total.toString(),
-            totalWorkHours: workStr,
-            avgResolutionTime: avgResStr
-        };
-    });
+        const jsonData = XLSX.utils.sheet_to_json(worksheet);
+        const headers = jsonData.length > 0 ? Object.keys(jsonData[0] as object) : [];
+        return { headers, rawData: jsonData };
+    } catch (e: any) {
+        console.error("Read Excel Error:", e);
+        // Return safe empty data instead of crashing if possible, or rethrow for UI handling
+        throw new Error(e.message || "Failed to read Excel file");
+    }
 };
 
-export const mapExcelDataToReports = (data: any[], mapping: Record<string, string>): { reports: Record<string, ReportData>, warnings: string[], duplicateIds: Set<string> } => {
+export const guessColumnMapping = (header: string): string | null => {
+    const h = header.toLowerCase().trim();
+    
+    // Ordered by priority to prevent incorrect matches
+    if (h.includes('date') || h.includes('deadline') || h.includes('created on')) return 'date';
+    if (h.includes('subject') || h.includes('item') || h.includes('issue')) return 'item';
+    if (h.includes('ticket') || h.includes('sequence') || h.includes('id')) return 'ticketNumber';
+    if (h.includes('assign') || h.includes('tech')) return 'assignee';
+    if (h.includes('status') || h.includes('stage') || h.includes('kanban')) return 'status';
+    if (h.includes('priority')) return 'priority';
+    if (h.includes('team') || h.includes('category') || h.includes('customer')) return 'team';
+    if (h.includes('remark') || h.includes('activit') || h.includes('description') || h.includes('resolution')) return 'remarks';
+    if (h.includes('created by')) return 'createdBy';
+    if (h.includes('duration') || h.includes('time spent')) return 'duration';
+    if (h.includes('age') || h.includes('open time')) return 'ticketAgeHours';
+    if (h.includes('escalation')) return 'escalation';
+    if (h.includes('vendor') || h.includes('collab')) return 'collab';
+    
+    return null;
+};
+
+export const mapExcelDataToReports = (rawData: any[], mapping: Record<string, string>) => {
     const reports: Record<string, ReportData> = {};
     const warnings: string[] = [];
     const duplicateIds = new Set<string>();
 
-    data.forEach((row, index) => {
-        const dateRaw = row[mapping['date']];
-        const date = parseExcelDate(dateRaw);
-        
-        if (!date) {
-            warnings.push(`Row ${index + 2}: Invalid or missing date.`);
-            return;
+    rawData.forEach((row, index) => {
+        // Essential: Date
+        const dateKey = mapping['date'];
+        if (!dateKey || !row[dateKey]) return;
+
+        const dateStr = parseExcelDate(row[dateKey]);
+        if (!dateStr) {
+            return; // Skip invalid date rows
         }
 
-        if (!reports[date]) {
-            reports[date] = {
-                date: toDisplayDate(date),
+        const displayDate = dateStr.split('-').reverse().join('/'); // YYYY-MM-DD -> DD/MM/YYYY
+
+        if (!reports[dateStr]) {
+            reports[dateStr] = {
+                date: displayDate,
                 mainTickets: [],
                 collabTickets: [],
                 pendingTickets: [],
@@ -210,126 +160,268 @@ export const mapExcelDataToReports = (data: any[], mapping: Record<string, strin
             };
         }
 
-        const item = {
+        // Map fields
+        const item: any = {
             id: generateId(),
-            item: String(row[mapping['item']] || ''),
-            ticketNumber: String(row[mapping['ticketNumber']] || ''),
-            createdBy: String(row[mapping['createdBy']] || ''),
-            duration: String(row[mapping['duration']] || ''),
-            assignee: String(row[mapping['assignee']] || ''),
-            status: String(row[mapping['status']] || ''),
-            priority: String(row[mapping['priority']] || ''),
-            team: String(row[mapping['team']] || ''),
-            ticketAgeHours: String(row[mapping['ticketAgeHours']] || ''),
-            escalation: String(row[mapping['escalation']] || ''),
-            remarks: String(row[mapping['remarks']] || ''),
-            collab: String(row[mapping['collab']] || ''),
-            deadline: String(row[mapping['deadline']] || ''),
-            dueDate: String(row[mapping['dueDate']] || '')
+            no: '',
+            item: mapping['item'] ? String(row[mapping['item']] || '') : '',
+            ticketNumber: mapping['ticketNumber'] ? String(row[mapping['ticketNumber']] || '') : '',
+            createdBy: mapping['createdBy'] ? String(row[mapping['createdBy']] || '') : 'Import',
+            duration: mapping['duration'] ? String(row[mapping['duration']] || '') : '',
+            assignee: mapping['assignee'] ? String(row[mapping['assignee']] || '') : 'Unassigned',
+            status: mapping['status'] ? String(row[mapping['status']] || '') : 'Open',
+            priority: mapping['priority'] ? String(row[mapping['priority']] || '') : 'Medium',
+            team: mapping['team'] ? String(row[mapping['team']] || '') : 'Helpdesk',
+            ticketAgeHours: mapping['ticketAgeHours'] ? String(row[mapping['ticketAgeHours']] || '') : '',
+            escalation: mapping['escalation'] ? String(row[mapping['escalation']] || '') : 'No',
+            remarks: mapping['remarks'] ? String(row[mapping['remarks']] || '') : '',
         };
 
-        const type = String(row[mapping['type']] || '').toLowerCase();
+        // Determine Type
+        const typeKey = mapping['type'];
+        let type = 'Main';
+        if (typeKey && row[typeKey]) type = String(row[typeKey]);
+        
+        // Auto-categorize based on Assignee count (Collab detection)
+        // If assignee contains ',' or '&', we treat it as collaborative
+        const assignee = item.assignee || '';
+        const isMultiAssignee = assignee.includes(',') || assignee.includes('&');
 
-        if (type.includes('collab')) {
-            reports[date].collabTickets.push({ ...item, no: String(reports[date].collabTickets.length + 1) } as CollabTicket);
-        } else if (type.includes('pending')) {
-            reports[date].pendingTickets.push({ ...item, createdOn: toDisplayDate(date) } as PendingTicket);
-        } else if (type.includes('project')) {
-            reports[date].upcomingProjects.push({ ...item, date: toDisplayDate(date) } as UpcomingProject);
-        } else {
-            reports[date].mainTickets.push({ ...item, no: String(reports[date].mainTickets.length + 1) } as MainTicket);
+        // Auto-categorize if no explicit type column found
+        if (!typeKey) {
+            const s = item.status.toLowerCase();
+            if (s.includes('pending') || s.includes('hold')) type = 'Pending';
+            else if (s.includes('project')) type = 'Project';
+            else if (isMultiAssignee) type = 'Collab';
+            else type = 'Main';
         }
-    });
 
-    Object.values(reports).forEach(r => {
-        r.techTeamMetrics = calculateDailyTechMetrics(r);
+        if (type.toLowerCase().includes('pending')) {
+            reports[dateStr].pendingTickets.push({ ...item, createdOn: displayDate });
+        } else if (type.toLowerCase().includes('collab')) {
+            reports[dateStr].collabTickets.push({ ...item, collab: 'Joint Effort' });
+        } else if (type.toLowerCase().includes('project')) {
+            reports[dateStr].upcomingProjects.push({ ...item, date: displayDate, deadline: '', dueDate: '' });
+        } else {
+            // Main Ticket
+            item.no = (reports[dateStr].mainTickets.length + 1).toString();
+            reports[dateStr].mainTickets.push(item);
+        }
     });
 
     return { reports, warnings, duplicateIds };
 };
 
 export const generateSqlScript = (reports: Record<string, ReportData>): string => {
-    let script = `-- Helpdesk Pro Database Dump\n-- Generated: ${new Date().toISOString()}\n\n`;
+    let script = `-- Generated SQL Dump\n-- Date: ${new Date().toISOString()}\n\n`;
     
-    script += `
-CREATE TABLE IF NOT EXISTS daily_reports (
-    report_date DATE PRIMARY KEY
-);\n
-CREATE TABLE IF NOT EXISTS main_tickets (
-    id TEXT PRIMARY KEY,
-    report_date DATE REFERENCES daily_reports(report_date),
-    item TEXT,
-    ticket_number TEXT,
-    created_by TEXT,
-    duration TEXT,
-    assignee TEXT,
-    status TEXT,
-    priority TEXT,
-    team TEXT,
-    ticket_age_hours TEXT,
-    escalation TEXT,
-    remarks TEXT
-);\n
-\n`;
+    script += `CREATE TABLE IF NOT EXISTS daily_reports (report_date DATE PRIMARY KEY);\n`;
+    
+    script += `CREATE TABLE IF NOT EXISTS main_tickets (
+        id TEXT PRIMARY KEY, 
+        report_date DATE, 
+        ticket_number TEXT, 
+        item TEXT, 
+        status TEXT, 
+        assignee TEXT, 
+        priority TEXT, 
+        team TEXT,
+        created_by TEXT,
+        duration TEXT,
+        ticket_age_hours TEXT,
+        escalation TEXT,
+        remarks TEXT
+    );\n`; 
+
+    script += `CREATE TABLE IF NOT EXISTS pending_tickets (
+        id TEXT PRIMARY KEY, 
+        report_date DATE, 
+        created_on DATE,
+        ticket_number TEXT, 
+        item TEXT, 
+        status TEXT, 
+        assignee TEXT, 
+        priority TEXT, 
+        team TEXT,
+        created_by TEXT,
+        duration TEXT,
+        ticket_age_hours TEXT,
+        escalation TEXT,
+        remarks TEXT
+    );\n`;
+
+    script += `CREATE TABLE IF NOT EXISTS collab_tickets (
+        id TEXT PRIMARY KEY, 
+        report_date DATE, 
+        ticket_number TEXT, 
+        item TEXT, 
+        status TEXT, 
+        assignee TEXT, 
+        priority TEXT, 
+        team TEXT,
+        created_by TEXT,
+        duration TEXT,
+        ticket_age_hours TEXT,
+        escalation TEXT,
+        remarks TEXT,
+        collab_partner TEXT
+    );\n`;
+
+    script += `CREATE TABLE IF NOT EXISTS upcoming_projects (
+        id TEXT PRIMARY KEY, 
+        report_date DATE, 
+        project_date DATE,
+        ticket_number TEXT, 
+        item TEXT, 
+        status TEXT, 
+        assignee TEXT, 
+        team TEXT, 
+        duration TEXT, 
+        ticket_age_hours TEXT, 
+        escalation TEXT, 
+        deadline TEXT, 
+        due_date TEXT, 
+        remarks TEXT
+    );\n`;
+
+    script += `CREATE TABLE IF NOT EXISTS tech_metrics (
+        id TEXT PRIMARY KEY,
+        report_date DATE,
+        technician_name TEXT,
+        open_count TEXT,
+        in_progress_count TEXT,
+        on_hold_count TEXT,
+        scheduled_count TEXT,
+        resolved_count TEXT,
+        closed_count TEXT,
+        total_tickets TEXT,
+        total_work_hours TEXT,
+        avg_resolution_time TEXT
+    );\n`;
+
+    script += `\n`;
 
     Object.keys(reports).forEach(date => {
-        script += `INSERT INTO daily_reports (report_date) VALUES ('${date}') ON CONFLICT DO NOTHING;\n`;
+        script += `INSERT INTO daily_reports (report_date) VALUES ('${date}') ON CONFLICT (report_date) DO NOTHING;\n`;
         const r = reports[date];
+        
+        const safeString = (str: string) => (str || '').replace(/'/g, "''");
+
         r.mainTickets.forEach(t => {
-            script += `INSERT INTO main_tickets (id, report_date, item, ticket_number, status) VALUES ('${t.id}', '${date}', '${t.item.replace(/'/g, "''")}', '${t.ticketNumber}', '${t.status}');\n`;
+            script += `INSERT INTO main_tickets (id, report_date, ticket_number, item, status, assignee, priority, team, created_by, duration, ticket_age_hours, escalation, remarks) VALUES ('${t.id}', '${date}', '${safeString(t.ticketNumber)}', '${safeString(t.item)}', '${safeString(t.status)}', '${safeString(t.assignee)}', '${safeString(t.priority)}', '${safeString(t.team)}', '${safeString(t.createdBy)}', '${safeString(t.duration)}', '${safeString(t.ticketAgeHours)}', '${safeString(t.escalation)}', '${safeString(t.remarks)}');\n`;
+        });
+
+        r.pendingTickets.forEach(t => {
+            script += `INSERT INTO pending_tickets (id, report_date, created_on, ticket_number, item, status, assignee, priority, team, created_by, duration, ticket_age_hours, escalation, remarks) VALUES ('${t.id}', '${date}', '${safeString(t.createdOn)}', '${safeString(t.ticketNumber)}', '${safeString(t.item)}', '${safeString(t.status)}', '${safeString(t.assignee)}', '${safeString(t.priority)}', '${safeString(t.team)}', '${safeString(t.createdBy)}', '${safeString(t.duration)}', '${safeString(t.ticketAgeHours)}', '${safeString(t.escalation)}', '${safeString(t.remarks)}');\n`;
+        });
+
+        r.collabTickets.forEach(t => {
+            script += `INSERT INTO collab_tickets (id, report_date, ticket_number, item, status, assignee, priority, team, created_by, duration, ticket_age_hours, escalation, remarks, collab_partner) VALUES ('${t.id}', '${date}', '${safeString(t.ticketNumber)}', '${safeString(t.item)}', '${safeString(t.status)}', '${safeString(t.assignee)}', '${safeString(t.priority)}', '${safeString(t.team)}', '${safeString(t.createdBy)}', '${safeString(t.duration)}', '${safeString(t.ticketAgeHours)}', '${safeString(t.escalation)}', '${safeString(t.remarks)}', '${safeString(t.collab)}');\n`;
+        });
+
+        r.upcomingProjects.forEach(t => {
+            script += `INSERT INTO upcoming_projects (id, report_date, project_date, ticket_number, item, status, assignee, team, duration, ticket_age_hours, escalation, deadline, due_date, remarks) VALUES ('${t.id}', '${date}', '${safeString(t.date)}', '${safeString(t.ticketNumber)}', '${safeString(t.item)}', '${safeString(t.status)}', '${safeString(t.assignee)}', '${safeString(t.team)}', '${safeString(t.duration)}', '${safeString(t.ticketAgeHours)}', '${safeString(t.escalation)}', '${safeString(t.deadline)}', '${safeString(t.dueDate)}', '${safeString(t.remarks)}');\n`;
+        });
+
+        r.techTeamMetrics.forEach(t => {
+             script += `INSERT INTO tech_metrics (id, report_date, technician_name, open_count, in_progress_count, on_hold_count, scheduled_count, resolved_count, closed_count, total_tickets, total_work_hours, avg_resolution_time) VALUES ('${t.id}', '${date}', '${safeString(t.name)}', '${safeString(t.open)}', '${safeString(t.inProgress)}', '${safeString(t.onHold)}', '${safeString(t.scheduled)}', '${safeString(t.resolved)}', '${safeString(t.closed)}', '${safeString(t.totalTickets)}', '${safeString(t.totalWorkHours)}', '${safeString(t.avgResolutionTime)}');\n`;
         });
     });
-
+    
     return script;
 };
 
 export const generateJsonBackup = (reports: Record<string, ReportData>) => {
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(reports));
-    const downloadAnchorNode = document.createElement('a');
-    downloadAnchorNode.setAttribute("href", dataStr);
-    downloadAnchorNode.setAttribute("download", "helpdesk_backup.json");
-    document.body.appendChild(downloadAnchorNode);
-    downloadAnchorNode.click();
-    downloadAnchorNode.remove();
+    const jsonStr = JSON.stringify(reports, null, 2);
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `helpdesk_backup_${new Date().toISOString().split('T')[0]}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
 };
 
 export const generateCSV = (data: any[], filename: string) => {
-    const worksheet = XLSX.utils.json_to_sheet(data);
-    const csv = XLSX.utils.sheet_to_csv(worksheet);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement("a");
-    if (link.download !== undefined) {
-        const url = URL.createObjectURL(blob);
-        link.setAttribute("href", url);
-        link.setAttribute("download", filename);
-        link.style.visibility = 'hidden';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-    }
+    if (data.length === 0) return;
+    const headers = Object.keys(data[0]);
+    const csvContent = [
+        headers.join(','),
+        ...data.map(row => headers.map(fieldName => {
+            let val = row[fieldName] === null || row[fieldName] === undefined ? '' : String(row[fieldName]);
+            val = val.replace(/"/g, '""');
+            if (val.search(/("|,|\n)/g) >= 0) val = `"${val}"`;
+            return val;
+        }).join(','))
+    ].join('\n');
+
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', filename);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
 };
 
-export const generateExcelReport = (report: ReportData) => {
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(report.mainTickets), "Main Tickets");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(report.collabTickets), "Collab Tickets");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(report.pendingTickets), "Pending Tickets");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(report.techTeamMetrics), "Metrics");
-    XLSX.writeFile(wb, `Helpdesk_Report_${report.date.replace(/\//g, '-')}.xlsx`);
-};
-
-export const getSampleCSV = () => {
-    return "Date,Item,Ticket Number,Status,Assignee\n2025-01-01,Printer Issue,INC-1001,Open,Jefry";
-};
-
-export const mergeReportDatasets = (existingData: Record<string, ReportData>, newData: Record<string, ReportData>): Record<string, ReportData> => {
-    const merged = { ...existingData };
-    Object.keys(newData).forEach(isoDate => {
-        merged[isoDate] = newData[isoDate];
+export const mergeReportDatasets = (existing: Record<string, ReportData>, incoming: Record<string, ReportData>) => {
+    const merged = { ...existing };
+    Object.keys(incoming).forEach(date => {
+        if (!merged[date]) {
+            merged[date] = incoming[date];
+        } else {
+            // Smart Merge: Concat lists
+            merged[date] = {
+                ...merged[date],
+                mainTickets: [...merged[date].mainTickets, ...incoming[date].mainTickets],
+                collabTickets: [...merged[date].collabTickets, ...incoming[date].collabTickets],
+                pendingTickets: [...merged[date].pendingTickets, ...incoming[date].pendingTickets],
+                upcomingProjects: [...merged[date].upcomingProjects, ...incoming[date].upcomingProjects],
+            };
+        }
     });
     return merged;
 };
 
-export const getMockReports = (): Record<string, ReportData> => {
-    return SEED_DATA;
+export const generateExcelReport = (report: ReportData) => {
+    const wb = XLSX.utils.book_new();
+    let hasSheets = false;
+    
+    if (report.mainTickets.length > 0) {
+        const ws = XLSX.utils.json_to_sheet(report.mainTickets);
+        XLSX.utils.book_append_sheet(wb, ws, "Main Tickets");
+        hasSheets = true;
+    }
+    if (report.collabTickets.length > 0) {
+        const ws = XLSX.utils.json_to_sheet(report.collabTickets);
+        XLSX.utils.book_append_sheet(wb, ws, "Collab Tickets");
+        hasSheets = true;
+    }
+    if (report.pendingTickets.length > 0) {
+        const ws = XLSX.utils.json_to_sheet(report.pendingTickets);
+        XLSX.utils.book_append_sheet(wb, ws, "Pending Tickets");
+        hasSheets = true;
+    }
+    if (report.techTeamMetrics.length > 0) {
+        const ws = XLSX.utils.json_to_sheet(report.techTeamMetrics);
+        XLSX.utils.book_append_sheet(wb, ws, "Metrics");
+        hasSheets = true;
+    }
+    if (report.upcomingProjects.length > 0) {
+        const ws = XLSX.utils.json_to_sheet(report.upcomingProjects);
+        XLSX.utils.book_append_sheet(wb, ws, "Projects");
+        hasSheets = true;
+    }
+
+    if (!hasSheets) {
+        // Safe-guard against "Workbook is empty" error by adding a placeholder sheet
+        const ws = XLSX.utils.json_to_sheet([{ "Status": "No data available for this report." }]);
+        XLSX.utils.book_append_sheet(wb, ws, "Report");
+    }
+
+    XLSX.writeFile(wb, `Daily_Report_${report.date.replace(/\//g, '-')}.xlsx`);
 };

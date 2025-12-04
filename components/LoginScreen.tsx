@@ -1,11 +1,13 @@
 
 import React, { useState } from 'react';
 import { ShieldCheck, Mail, Lock, ArrowRight, CheckCircle, AlertCircle, Sun, Moon, LayoutDashboard, Database, BarChart3, Settings, Server, ArrowLeft, Globe, Command, X, FileText } from 'lucide-react';
+import { setSessionPassphrase } from '../utils/security'; // Import the new function
 
 interface LoginScreenProps {
-  onLoginSuccess: (username: string) => void;
+  onLoginSuccess: (username: string, passphrase?: string) => void; // Updated to accept optional passphrase
   isDarkMode?: boolean;
   toggleTheme?: () => void;
+  isProductionMode: boolean; // New prop for production mode
 }
 
 type LoginProvider = 'none' | 'gmail' | 'apple' | 'standard';
@@ -44,15 +46,17 @@ In no event shall the Developer be liable for any special, incidental, indirect,
 This Agreement is effective until terminated. Your rights under this Agreement will terminate immediately if you fail to comply with any provision of this Agreement.
 `;
 
-const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, toggleTheme }) => {
+const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, toggleTheme, isProductionMode }) => {
   const [loginProvider, setLoginProvider] = useState<LoginProvider>('none');
   
   // Login State
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [masterPassphrase, setMasterPassphrase] = useState(''); // New state for encryption passphrase
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [loadingText, setLoadingText] = useState('');
+  const [eulaAccepted, setEulaAccepted] = useState(false); // New EULA state
 
   // SMTP Config State
   const [showSmtp, setShowSmtp] = useState(false);
@@ -66,6 +70,8 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
       setLoginProvider(provider);
       setError(null);
       setPassword('');
+      setMasterPassphrase(''); // Reset passphrase on provider switch
+      setEulaAccepted(false); // Reset EULA on provider switch
       // Pre-fill SMTP based on provider
       if (provider === 'gmail') {
           setSmtpHost('smtp.gmail.com');
@@ -81,6 +87,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
 
   const handleStandardLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+
     setError(null);
     setIsLoading(true);
     setLoadingText('Authenticating...');
@@ -90,25 +97,49 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
 
     const lowerEmail = email.toLowerCase().trim();
 
+    // Check EULA for standard login
+    if (!eulaAccepted) {
+      setError("You must accept the EULA and Terms of Service to log in.");
+      setIsLoading(false);
+      return;
+    }
+
     // 1. Hardcoded Credentials check (Admin)
+    // CRITICAL SECURITY WARNING: Hardcoded credentials are a severe vulnerability.
+    // In a production system, these MUST be replaced with a secure authentication backend.
     if ((lowerEmail === 'admin' || lowerEmail === 'admin@helpdesk.com') && password === 'KboFM@2025') {
-      onLoginSuccess('System Administrator');
+      if (!masterPassphrase) {
+        setError("Admin login requires a Master Passphrase for encryption. Please enter one.");
+        setIsLoading(false);
+        return;
+      }
+      setSessionPassphrase(masterPassphrase); // Store passphrase for session encryption
+      onLoginSuccess('System Administrator', masterPassphrase); // Pass passphrase to context
       return;
     }
 
     // 2. Hardcoded Credentials check (HR)
+    // CRITICAL SECURITY WARNING: Hardcoded credentials are a severe vulnerability.
     if ((lowerEmail === 'hr' || lowerEmail === 'hr@helpdesk.com') && password === 'HR@2025') {
       onLoginSuccess('HR User');
       return;
     }
 
-    // 3. Hardcoded Credentials check (Demo)
+    // 3. Hardcoded Credentials check (Demo) - This should be removed in production
+    // CRITICAL SECURITY WARNING: Hardcoded credentials are a severe vulnerability.
     if ((lowerEmail === 'demo' || lowerEmail === 'demo@helpdesk.com') && password === 'Demo') {
+      // Allow demo user only if not in production mode
+      if (isProductionMode) {
+          setError("Demo login is disabled in Production Mode.");
+          setIsLoading(false);
+          return;
+      }
       onLoginSuccess('Demo User');
       return;
     }
 
     // 4. Check LocalStorage for registered users
+    // CRITICAL SECURITY WARNING: Client-side storage of user credentials (even hashed/encrypted) is generally insecure.
     const storedUsers = JSON.parse(localStorage.getItem('kbofms_users') || '{}');
     if (storedUsers[email] && storedUsers[email].password === password) {
         onLoginSuccess(email);
@@ -128,6 +159,11 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
           return;
       }
 
+      if (!eulaAccepted) {
+          setError("You must accept the EULA and Terms of Service to log in.");
+          return;
+      }
+
       setIsLoading(true);
       setLoadingText(`Connecting to ${smtpHost}...`);
 
@@ -141,6 +177,11 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
               onLoginSuccess(email);
           }, 1000);
       }, 1000);
+  };
+
+  const isSystemAdminLogin = (email: string) => {
+    const lowerEmail = email.toLowerCase().trim();
+    return lowerEmail === 'admin' || lowerEmail === 'admin@helpdesk.com';
   };
 
   return (
@@ -209,7 +250,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                     <span className="text-2xl font-bold tracking-tight">Helpdesk Pro</span>
                 </div>
                 <h2 className="text-4xl font-bold leading-tight mb-4">
-                    Facility Management <br/> <span className="text-blue-400">Reimagined.</span>
+                    KBO <br/> <span className="text-blue-400">Facility Management Services</span>
                 </h2>
                 <p className="text-slate-400 text-lg max-w-md">
                     Streamline operations, ensure compliance, and boost technician productivity with AI-driven analytics.
@@ -330,12 +371,19 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                             </div>
                         </div>
 
-                        <button 
-                            onClick={() => handleProviderSelect('standard')}
-                            className="w-full py-3 text-center text-sm font-medium text-gray-600 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                        >
-                            System Administrator Login
-                        </button>
+                        {/* Conditionally render Demo User login */}
+                        {!isProductionMode ? (
+                            <button 
+                                onClick={() => handleProviderSelect('standard')}
+                                className="w-full py-3 text-center text-sm font-medium text-gray-600 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                            >
+                                System Administrator Login
+                            </button>
+                        ) : (
+                            <p className="text-center text-xs text-gray-400 dark:text-gray-500 italic mt-4">
+                                Demo login is disabled in Production Mode.
+                            </p>
+                        )}
                     </div>
                 )}
 
@@ -423,9 +471,23 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                             )}
                         </div>
                         
+                        {/* EULA Checkbox */}
+                        <div className="flex items-center gap-2 mt-4">
+                            <input
+                                type="checkbox"
+                                id="eula-agree"
+                                checked={eulaAccepted}
+                                onChange={(e) => setEulaAccepted(e.target.checked)}
+                                className="w-4 h-4 text-blue-600 bg-gray-100 border-gray-300 rounded focus:ring-blue-500 dark:focus:ring-blue-600 dark:ring-offset-gray-800 focus:ring-2 dark:bg-gray-700 dark:border-gray-600"
+                            />
+                            <label htmlFor="eula-agree" className="text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
+                                I agree to the <button type="button" onClick={() => setShowEula(true)} className="underline text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-500 transition-colors">EULA & Terms of Service</button>
+                            </label>
+                        </div>
+
                         <button 
                             type="submit"
-                            disabled={isLoading}
+                            disabled={isLoading || !eulaAccepted}
                             className={`w-full font-bold py-3 rounded-lg shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed ${
                                 loginProvider === 'gmail' 
                                 ? 'bg-red-600 hover:bg-red-700 text-white shadow-red-600/20' 
@@ -439,7 +501,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
 
                         <div className="mt-4 text-center">
                             <p className="text-[10px] text-gray-400">
-                                By signing in, you agree to our <button type="button" onClick={() => setShowEula(true)} className="underline hover:text-gray-600 dark:hover:text-gray-200 transition-colors">EULA & Terms of Service</button>.
+                                This system is for authorized personnel only.
                             </p>
                         </div>
                     </form>
@@ -449,13 +511,16 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                 {loginProvider === 'standard' && (
                     <form onSubmit={handleStandardLogin} className="space-y-5 animate-in fade-in slide-in-from-right-8 duration-300">
                         <div className="space-y-1.5">
-                            <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">System ID / Email</label>
+                            <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300">System ID / Email</label>
                             <div className="relative">
                                 <Mail className="absolute left-3 top-3 text-gray-400" size={18} />
                                 <input 
                                     type="text" 
                                     value={email}
                                     onChange={(e) => setEmail(e.target.value)}
+                                    onBlur={(e) => { // Reset passphrase if not admin
+                                      if (!isSystemAdminLogin(e.target.value)) setMasterPassphrase('');
+                                    }}
                                     className="w-full bg-gray-50 dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg py-2.5 pl-10 pr-4 text-gray-900 dark:text-white placeholder-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all"
                                     placeholder="admin@helpdesk.com"
                                 />
@@ -477,9 +542,43 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                             </div>
                         </div>
                         
+                        {/* Master Passphrase input for Admin */}
+                        {isSystemAdminLogin(email) && (
+                            <div className="space-y-1.5 bg-red-50 dark:bg-red-900/10 p-3 rounded-lg border border-red-200 dark:border-red-800 animate-in fade-in slide-in-from-top-2">
+                                <label className="text-sm font-bold text-red-700 dark:text-red-300">Master Passphrase (Encryption Key)</label>
+                                <p className="text-xs text-red-600 dark:text-red-400 mb-2">
+                                  This passphrase will be used to encrypt/decrypt sensitive settings. <strong>Remember it!</strong>
+                                </p>
+                                <div className="relative">
+                                    <Lock className="absolute left-3 top-3 text-red-400" size={18} />
+                                    <input 
+                                        type="password" 
+                                        value={masterPassphrase}
+                                        onChange={(e) => setMasterPassphrase(e.target.value)}
+                                        className="w-full bg-red-100 dark:bg-red-900/30 border border-red-300 dark:border-red-700 rounded-lg py-2.5 pl-10 pr-4 text-red-900 dark:text-white placeholder-red-400 focus:ring-2 focus:ring-red-500 focus:border-transparent outline-none transition-all"
+                                        placeholder="Enter your master passphrase"
+                                    />
+                                </div>
+                            </div>
+                        )}
+
+                        {/* EULA Checkbox for Standard Login */}
+                        <div className="flex items-center gap-2 mt-4">
+                            <input
+                                type="checkbox"
+                                id="eula-agree-standard"
+                                checked={eulaAccepted}
+                                onChange={(e) => setEulaAccepted(e.target.checked)}
+                                className="w-4 h-4 text-blue-600 bg-gray-100 border-gray-300 rounded focus:ring-blue-500 dark:focus:ring-blue-600 dark:ring-offset-gray-800 focus:ring-2 dark:bg-gray-700 dark:border-gray-600"
+                            />
+                            <label htmlFor="eula-agree-standard" className="text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
+                                I agree to the <button type="button" onClick={() => setShowEula(true)} className="underline text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-500 transition-colors">EULA & Terms of Service</button>
+                            </label>
+                        </div>
+
                         <button 
                             type="submit"
-                            disabled={isLoading}
+                            disabled={isLoading || !eulaAccepted || (isSystemAdminLogin(email) && !masterPassphrase)}
                             className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow-lg shadow-blue-600/20 transition-all flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed"
                         >
                             {isLoading ? loadingText : (
@@ -487,15 +586,9 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, isDarkMode, t
                             )}
                         </button>
 
-                        <div className="mt-4 p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-900/30 rounded-lg">
-                            <p className="text-xs text-center text-blue-700 dark:text-blue-300 font-medium">
-                                Admin Credentials: admin / KboFM@2025
-                            </p>
-                        </div>
-
                         <div className="text-center">
                             <p className="text-[10px] text-gray-400">
-                                By signing in, you agree to our <button type="button" onClick={() => setShowEula(true)} className="underline hover:text-gray-600 dark:hover:text-gray-200 transition-colors">EULA & Terms of Service</button>.
+                                This system is for authorized personnel only.
                             </p>
                         </div>
                     </form>

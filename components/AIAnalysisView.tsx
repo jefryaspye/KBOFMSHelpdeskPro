@@ -65,7 +65,8 @@ const AIAnalysisView: React.FC<AIAnalysisViewProps> = ({ reports }) => {
       timestamp: new Date()
     };
 
-    setMessages(prev => [...prev, userMsg]);
+    const newMessages = [...messages, userMsg];
+    setMessages(newMessages);
     setInput('');
     setIsThinking(true);
 
@@ -73,14 +74,13 @@ const AIAnalysisView: React.FC<AIAnalysisViewProps> = ({ reports }) => {
       let response = "";
       
       if (mode === 'analyst') {
-          // Convert reports object to array for easier processing by AI
           const dataContext = Object.keys(reports).map(date => ({
             date,
             ...reports[date]
           }));
-          response = await queryHelpdeskData(text, dataContext);
+          const historyForAI = newMessages.map(msg => ({ role: msg.role, text: msg.content }));
+          response = await queryHelpdeskData(text, dataContext, historyForAI);
       } else {
-          // Customer Service Mode
           response = await askSystemSupport(text);
       }
 
@@ -178,7 +178,7 @@ const AIAnalysisView: React.FC<AIAnalysisViewProps> = ({ reports }) => {
           {messages.map((msg) => (
             <div 
               key={msg.id} 
-              className={`flex gap-4 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}
+              className={`flex gap-4 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'} animate-in fade-in slide-in-from-bottom-2`}
             >
               <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
                   msg.role === 'ai' 
@@ -222,15 +222,17 @@ const AIAnalysisView: React.FC<AIAnalysisViewProps> = ({ reports }) => {
               </div>
             </div>
           ))}
+          
+          {/* Loading Indicator */}
           {isThinking && (
-            <div className="flex gap-4">
+            <div className="flex gap-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
               <div className={`w-10 h-10 rounded-full text-white flex items-center justify-center shrink-0 animate-pulse ${mode === 'analyst' ? 'bg-purple-600' : 'bg-blue-600'}`}>
                 <Bot size={20} />
               </div>
-              <div className="bg-white dark:bg-neutral-800 p-4 rounded-2xl rounded-tl-none border border-gray-100 dark:border-neutral-700 flex items-center gap-2">
-                <Loader2 size={16} className={`animate-spin ${mode === 'analyst' ? 'text-purple-500' : 'text-blue-500'}`} />
-                <span className="text-sm text-gray-500">
-                    {mode === 'analyst' ? 'Analyzing data...' : 'Searching manual...'}
+              <div className="bg-white dark:bg-neutral-800 p-4 rounded-2xl rounded-tl-none border border-gray-100 dark:border-neutral-700 flex items-center gap-3 shadow-sm">
+                <Loader2 size={18} className={`animate-spin ${mode === 'analyst' ? 'text-purple-500' : 'text-blue-500'}`} />
+                <span className="text-sm text-gray-500 dark:text-gray-400 font-medium">
+                    {mode === 'analyst' ? 'Analyzing database records...' : 'Searching manual & guidelines...'}
                 </span>
               </div>
             </div>

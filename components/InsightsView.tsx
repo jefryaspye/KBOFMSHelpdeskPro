@@ -1,12 +1,45 @@
 
 import React, { useState, useMemo } from 'react';
 import { ReportData } from '../types';
-import { TrendingUp, BarChart3, Table as TableIcon, CalendarRange, Search, BarChart2, BarChart4, SearchX } from 'lucide-react';
+import { TrendingUp, BarChart3, Table as TableIcon, CalendarRange, Search, BarChart2, BarChart4, SearchX, PieChart } from 'lucide-react';
 import GroupedBarChart from './GroupedBarChart';
+import PieChartComponent from './PieChart';
 
 interface InsightsViewProps {
   reports: Record<string, ReportData>;
 }
+
+// --- Helper functions for binary search ---
+// Find the index of the first element >= target
+const findLowerBoundIndex = (arr: string[], target: string): number => {
+  let low = 0;
+  let high = arr.length;
+  while (low < high) {
+    const mid = Math.floor(low + (high - low) / 2);
+    if (arr[mid] < target) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+};
+
+// Find the index of the first element > target
+const findUpperBoundIndex = (arr: string[], target: string): number => {
+  let low = 0;
+  let high = arr.length;
+  while (low < high) {
+    const mid = Math.floor(low + (high - low) / 2);
+    if (arr[mid] <= target) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+};
+
 
 const InsightsView: React.FC<InsightsViewProps> = ({ reports }) => {
   // Default to current month
@@ -17,17 +50,25 @@ const InsightsView: React.FC<InsightsViewProps> = ({ reports }) => {
   const [dateRange, setDateRange] = useState({ start: firstDay, end: lastDay });
   const [appliedRange, setAppliedRange] = useState({ start: firstDay, end: lastDay });
 
-  // --- Data Processing Logic (Mirrors Dashboard) ---
+  // Pre-sort all available report dates once. This acts as our searchable index.
+  const sortedDates = useMemo(() => {
+    return Object.keys(reports).sort();
+  }, [reports]);
+
+  // --- Optimized Filtering Logic ---
   const filteredData = useMemo(() => {
-    const availableDates = Object.keys(reports);
     const { start, end } = appliedRange;
     
-    const matchingDates = availableDates.filter(date => {
-      return date >= start && date <= end;
-    });
+    // Use binary search on the sorted "index" to find the slice of relevant dates.
+    // This is significantly faster (O(log n)) than iterating over all dates (O(n)).
+    const startIndex = findLowerBoundIndex(sortedDates, start);
+    const endIndex = findUpperBoundIndex(sortedDates, end); // This finds index of first element > end date
 
-    return matchingDates.sort().map(date => ({ isoDate: date, ...reports[date] }));
-  }, [reports, appliedRange]);
+    const matchingDates = sortedDates.slice(startIndex, endIndex);
+
+    // Map only the relevant slice of dates to their full report data.
+    return matchingDates.map(date => ({ isoDate: date, ...reports[date] }));
+  }, [reports, appliedRange, sortedDates]);
 
   const hasData = filteredData.length > 0;
 
@@ -275,39 +316,13 @@ const InsightsView: React.FC<InsightsViewProps> = ({ reports }) => {
                 </div>
             </div>
 
-            {/* 3. Workload Distribution (Stacked Bar) */}
+            {/* 3. Workload Distribution (Pie Chart) */}
             <div className="bg-white dark:bg-neutral-900 p-6 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 h-[450px] flex flex-col">
                 <h3 className="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2 mb-4">
-                    <BarChart2 size={18}/> Individual Workload
+                    <PieChart size={18}/> Individual Workload (Tickets Assigned)
                 </h3>
-                <div className="flex-1 flex flex-col justify-end">
-                    <div className="relative h-full border-l border-b border-gray-200 dark:border-neutral-700 pl-2 mb-2 flex justify-around items-end">
-                        {pivotData.map((tech, i) => {
-                            const maxVal = Math.max(...pivotData.map(t => t.total));
-                            const heightPct = maxVal > 0 ? (tech.total / maxVal) * 100 : 0;
-                            const getSegPct = (val: number) => tech.total > 0 ? (val / tech.total) * 100 : 0;
-                            const details = tech.details;
-                            return (
-                                <div key={i} className="flex flex-col items-center w-full h-full justify-end">
-                                    <div className="w-8 md:w-12 rounded-t overflow-hidden flex flex-col-reverse bg-gray-100 dark:bg-neutral-800 relative transition-all duration-300 hover:brightness-110 cursor-pointer shadow-sm" style={{ height: `${heightPct}%` }}>
-                                        {details.closed > 0 && <div style={{ height: `${getSegPct(details.closed)}%` }} className="bg-emerald-500 w-full" title={`Closed: ${details.closed}`}></div>}
-                                        {details.resolved > 0 && <div style={{ height: `${getSegPct(details.resolved)}%` }} className="bg-green-500 w-full" title={`Resolved: ${details.resolved}`}></div>}
-                                        {details.scheduled > 0 && <div style={{ height: `${getSegPct(details.scheduled)}%` }} className="bg-blue-500 w-full" title={`Scheduled: ${details.scheduled}`}></div>}
-                                        {details.inProgress > 0 && <div style={{ height: `${getSegPct(details.inProgress)}%` }} className="bg-indigo-500 w-full" title={`In Progress: ${details.inProgress}`}></div>}
-                                        {details.onHold > 0 && <div style={{ height: `${getSegPct(details.onHold)}%` }} className="bg-yellow-500 w-full" title={`On Hold: ${details.onHold}`}></div>}
-                                        {details.open > 0 && <div style={{ height: `${getSegPct(details.open)}%` }} className="bg-gray-400 w-full" title={`Open: ${details.open}`}></div>}
-                                    </div>
-                                    <span className="text-[10px] text-gray-500 mt-2 truncate w-full text-center">{tech.name}</span>
-                                </div>
-                            );
-                        })}
-                    </div>
-                    <div className="flex flex-wrap justify-center gap-x-3 gap-y-1 text-[9px]">
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-emerald-500 rounded-sm"></div> Closed</div>
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-blue-500 rounded-sm"></div> Sched</div>
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-yellow-500 rounded-sm"></div> Hold</div>
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-gray-400 rounded-sm"></div> Open</div>
-                    </div>
+                <div className="flex-1 flex items-center justify-center min-h-0">
+                    <PieChartComponent data={pivotData.map(p => ({ name: p.name, value: p.total }))} />
                 </div>
             </div>
 

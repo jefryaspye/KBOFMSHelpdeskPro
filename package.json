@@ -6,20 +6,21 @@
   "author": "Tc.JefryMohamadshah",
   "main": "electron/main.js",
   "type": "module",
+  "homepage": "https://[YOUR_GITHUB_USERNAME].github.io/helpdesk-daily-report-pro",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "electron:dev": "concurrently \"vite\" \"wait-on tcp:5173 && electron .\"",
-    "dist": "tsc && vite build && electron-builder"
+    "dist": "tsc && vite build && electron-builder",
+    "deploy": "gh-pages -d dist"
   },
   "dependencies": {
     "@google/genai": "^0.1.1",
     "@supabase/supabase-js": "^2.39.7",
     "lucide-react": "^0.344.0",
     "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "xlsx": "^0.18.5"
+    "react-dom": "^18.2.0"
   },
   "devDependencies": {
     "@types/react": "^18.2.66",
@@ -29,6 +30,7 @@
     "concurrently": "^8.2.2",
     "electron": "^29.1.0",
     "electron-builder": "^24.13.3",
+    "gh-pages": "^6.1.1",
     "postcss": "^8.4.35",
     "tailwindcss": "^3.4.1",
     "typescript": "^5.2.2",

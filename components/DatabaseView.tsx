@@ -1,9 +1,11 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { ReportData, PendingTicket } from '../types';
-import { Database, Download, Copy, Check, Table, Upload, FileJson, FileSpreadsheet, AlertCircle, CheckCircle, ArrowRight, Eye, Settings2, RefreshCw, ChevronDown, ChevronRight, List, Users, Clock, Briefcase, AlertTriangle, Trash2, CheckSquare, Square, Play, Terminal, Search, Filter, FileText, X, Bot, MessageSquare, Send, Loader2, Sparkles, ShieldCheck, ShieldAlert, Wrench, History, Columns, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { Database, Download, Copy, Check, Table, Upload, FileJson, FileSpreadsheet, AlertCircle, CheckCircle, ArrowRight, Eye, Settings2, RefreshCw, ChevronDown, ChevronRight, List, Users, Clock, Briefcase, AlertTriangle, Trash2, CheckSquare, Square, Play, Terminal, Search, Filter, FileText, X, Bot, MessageSquare, Send, Loader2, Sparkles, ShieldCheck, ShieldAlert, Wrench, History, Columns, ArrowUpDown, ArrowUp, ArrowDown, Cloud, Code, Layers } from 'lucide-react';
 import { readExcelFile, guessColumnMapping, mapExcelDataToReports, generateSqlScript, generateJsonBackup, generateCSV, getSampleCSV } from '../services/Data';
 import { askDatabaseManager, validateDataMerge } from '../services/geminiService';
+import { syncReportsToSupabase } from '../services/supabaseService';
+import OdooIntegrationModal from './OdooIntegrationModal';
 
 interface DatabaseViewProps {
   reports: Record<string, ReportData>;
@@ -12,20 +14,20 @@ interface DatabaseViewProps {
 }
 
 const IMPORT_FIELDS = [
-  { key: 'date', label: 'Date / SLA Deadline', required: true, description: "The column containing the date (e.g. 10/01/2024)" },
+  { key: 'date', label: 'Date / Created on / Close date / SLA Deadline', required: true, description: "The column containing the date (e.g. 10/01/2024)" },
   { key: 'type', label: 'Row Type', required: false, description: "Keywords: Collab, Pending, Project (Defaults to Main)" },
-  { key: 'item', label: 'Item / Subject', required: true, description: "The main issue description" },
-  { key: 'ticketNumber', label: 'Ticket Number / Sequence', required: false, description: "ID or Ref Number" },
+  { key: 'ticketNumber', label: 'Ticket IDs Sequence', required: false, description: "ID or Ref Number" },
+  { key: 'item', label: 'Subject / Item / Issue', required: true, description: "The main issue description" },
   { key: 'createdBy', label: 'Created By', required: false, description: "Who logged the ticket" },
-  { key: 'duration', label: 'Duration', required: false, description: "Time taken (e.g. 20 Minutes)" },
+  { key: 'duration', label: 'Duration / Time Spent', required: false, description: "Time taken (e.g. 20 Minutes)" },
   { key: 'assignee', label: 'Assignee / Assigned to', required: false, description: "Technician name" },
-  { key: 'status', label: 'Status / Stage / Kanban', required: false, description: "Closed, On-Hold, Scheduled, Done, To Do" },
+  { key: 'status', label: 'Status / Stage / Kanban State', required: false, description: "Closed, On-Hold, Scheduled, Done, To Do" },
   { key: 'priority', label: 'Priority', required: false, description: "Low, Medium, High, Critical" },
-  { key: 'team', label: 'Team / Customer', required: false, description: "Helpdesk, Vendor, etc." },
-  { key: 'remarks', label: 'Remarks / Activities', required: false, description: "Notes or comments" },
-  { key: 'ticketAgeHours', label: 'Ticket Age (Hours)', required: false, description: "Time ticket has been open" },
+  { key: 'team', label: 'Team / Customer / Category / Helpdesk Team', required: false, description: "Helpdesk, Vendor, etc." },
+  { key: 'remarks', label: 'Remarks / Activities / Description / Resolution', required: false, description: "Notes or comments" },
+  { key: 'ticketAgeHours', label: 'Ticket Age / Open Time (hours)', required: false, description: "Time ticket has been open" },
   { key: 'escalation', label: 'Escalation', required: false, description: "Management attention" },
-  { key: 'collab', label: 'Collab Partner', required: false, description: "For Collab tickets" },
+  { key: 'collab', label: 'Collab Partner / Vendor', required: false, description: "For Collab tickets" },
   { key: 'deadline', label: 'Deadline', required: false, description: "For Projects" },
   { key: 'dueDate', label: 'Due Date', required: false, description: "For Projects" },
 ];
@@ -59,7 +61,7 @@ const flattenTableData = (reports: Record<string, ReportData>) => {
 const generateLocalId = () => Math.random().toString(36).substring(2, 9);
 
 const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdateReports }) => {
-  const [viewMode, setViewMode] = useState<'tables' | 'query' | 'export' | 'ai_manager' | 'cleanup'>('tables');
+  const [viewMode, setViewMode] = useState<'tables' | 'query' | 'export' | 'ai_manager' | 'cleanup' | 'cloud'>('tables');
   const [activeTable, setActiveTable] = useState<string>('main_tickets');
   
   // Table View State (Search & Sort)
@@ -106,6 +108,12 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
   // Cleanup State
   const [misplacedCount, setMisplacedCount] = useState<number | null>(null);
   const [isRectifyModalOpen, setIsRectifyModalOpen] = useState(false);
+
+  // Cloud Sync State
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [generatedSeed, setGeneratedSeed] = useState(''); // Holds the full TS string
+  const [isOdooModalOpen, setIsOdooModalOpen] = useState(false);
 
 
   // Derived Data
@@ -367,13 +375,15 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
   const handleSendMessage = async () => {
       if(!aiInput.trim() || isThinking) return;
       const msg = aiInput;
-      setAiMessages(prev => [...prev, { role: 'user', text: msg }]);
+      
+      const newHistory = [...aiMessages, { role: 'user' as const, text: msg }];
+      setAiMessages(newHistory);
       setAiInput('');
       setIsThinking(true);
 
       // Prepare context about the DB with Column Names
       const schemaSummary = Object.keys(dbTables).map(t => {
-          const rows = (dbTables as any)[t];
+          const rows = (dbTables as Record<string, any[]>)[t] || [];
           const count = rows.length;
           // Get columns from first row if available
           let cols = 'id, report_date';
@@ -384,7 +394,9 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
           return `Table: ${t} (${count} rows)\nColumns: [${cols}]`;
       }).join('\n\n');
 
-      const response = await askDatabaseManager(msg, schemaSummary);
+      const recentHistory = newHistory.slice(-10);
+
+      const response = await askDatabaseManager(msg, schemaSummary, recentHistory);
       setAiMessages(prev => [...prev, { role: 'ai', text: response }]);
       setIsThinking(false);
   };
@@ -406,11 +418,11 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
   // --- Maintenance Handlers ---
   const scanForMixups = () => {
       let count = 0;
-      Object.values(reports).forEach(r => {
+      Object.values(reports).forEach((r: ReportData) => {
           r.mainTickets.forEach(t => {
-              const s = t.status ? t.status.toLowerCase() : '';
-              // Strict rule: Main Ticket MUST be Closed/Resolved/Completed/Done/Success
-              const isClosed = s.includes('closed') || s.includes('resolved') || s.includes('done') || s.includes('completed') || s.includes('success') || s.includes('finish');
+              const s = t.status ? t.status.toLowerCase().trim() : '';
+              // Strict rule: Main Ticket MUST be Closed or Resolved
+              const isClosed = s === 'closed' || s === 'resolved';
               
               // Any non-closed ticket in Main should be considered for moving
               if (!isClosed) {
@@ -431,9 +443,9 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
       Object.keys(newReports).forEach(date => {
           const report = newReports[date];
           const ticketsToMove = report.mainTickets.filter(t => {
-              const s = t.status ? t.status.toLowerCase() : '';
-              const isClosed = s.includes('closed') || s.includes('resolved') || s.includes('done') || s.includes('completed') || s.includes('success') || s.includes('finish');
-              // Move ANY ticket that is NOT closed
+              const s = t.status ? t.status.toLowerCase().trim() : '';
+              // Strict rule matches ServiceDeskView
+              const isClosed = s === 'closed' || s === 'resolved';
               return !isClosed;
           });
 
@@ -450,7 +462,7 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                   createdBy: t.createdBy,
                   duration: t.duration,
                   assignee: t.assignee,
-                  status: t.status,
+                  status: t.status, // KEEP STATUS AS IS ('Open', 'On Hold', etc.)
                   priority: t.priority,
                   team: t.team,
                   ticketAgeHours: t.ticketAgeHours,
@@ -498,10 +510,12 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
     }
 
     const threshold = 500;
-    const largeTables = Object.entries(dbTables).filter(([_, rows]) => rows.length > threshold);
+    // FIX: TypeScript's Object.entries is strictly typed; cast value to array to access length.
+    const largeTables = Object.entries(dbTables).filter(([_, rows]) => (rows as unknown[]).length > threshold);
     
     if (largeTables.length > 0) {
-      const details = largeTables.map(([name, rows]) => `- ${name}: ${rows.length} rows`).join('\n');
+      // FIX: TypeScript's Object.entries is strictly typed; cast value to array to access length.
+      const details = largeTables.map(([name, rows]) => `- ${name}: ${(rows as unknown[]).length} rows`).join('\n');
       const message = `Performance Warning: The following tables contain more than ${threshold} rows:\n\n${details}\n\nGenerating this SQL script might be resource-intensive. The system uses batch inserts (100 rows/batch) to optimize performance, but large files may still be created.\n\nDo you want to proceed with the download?`;
       
       if (!window.confirm(message)) return;
@@ -532,6 +546,350 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
   };
+
+  // --- Cloud Sync Handlers ---
+  const handleSupabaseSync = async () => {
+      setIsSyncing(true);
+      setSyncMessage("Connecting to Supabase...");
+      try {
+          const result = await syncReportsToSupabase(reports);
+          if (result.success) {
+              setSyncMessage("Sync Successful! Data is now live.");
+          } else {
+              setSyncMessage(`Sync Failed: ${result.message}`);
+          }
+      } catch (e: any) {
+          setSyncMessage(`Error: ${e.message}`);
+      } finally {
+          setIsSyncing(false);
+          setTimeout(() => setSyncMessage(null), 5000);
+      }
+  };
+
+  // Updated generateSeedSource to return full TS string for services/seedData.ts
+  const generateSeedSource = () => {
+      const flattened: any[] = [];
+      Object.keys(reports).forEach(date => {
+          const r = reports[date];
+          const isoDate = date.includes('/') ? date.split('/').reverse().join('-') : date; // Ensure YYYY-MM-DD
+          
+          const processTickets = (list: any[]) => {
+              list.forEach(t => {
+                  flattened.push({
+                      report_date: isoDate,
+                      id: t.id,
+                      item: t.item,
+                      ticketNumber: t.ticketNumber,
+                      createdBy: t.createdBy,
+                      duration: t.duration,
+                      assignee: t.assignee,
+                      status: t.status,
+                      priority: t.priority,
+                      team: t.team,
+                      remarks: t.remarks,
+                      ticketAgeHours: t.ticketAgeHours,
+                      escalation: t.escalation,
+                      no: t.no || '' // Ensure 'no' exists
+                  });
+              });
+          };
+          processTickets(r.mainTickets);
+          processTickets(r.pendingTickets);
+          processTickets(r.collabTickets);
+          // Note: Upcoming Projects and Tech Team Metrics are not included in the RAW_CSV seed format
+          // If needed, this logic should be extended and the parseSeedData function in seedData.ts updated.
+      });
+
+      // Handle empty data case for seed generation
+      if (flattened.length === 0) {
+          // Provide a minimal, empty seed structure if no data is available
+          const emptySeedContent = `import { ReportData, MainTicket } from '../types';
+
+const RAW_CSV = \`
+report_date,id,item,ticketNumber,createdBy,duration,assignee,status,priority,team,remarks,ticketAgeHours,escalation,no
+\`;
+
+const generateId = () => Math.random().toString(36).substring(2, 9);
+
+const parseSeedData = (): Record<string, ReportData> => {
+  const lines = RAW_CSV.trim().split('\\n');
+  if (lines.length <= 1) return {}; // Return empty if only header exists
+
+  const headers = lines[0].split(',');
+  const data: Record<string, ReportData> = {};
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    
+    const row: string[] = [];
+    let inQuote = false;
+    let current = '';
+    for (let j = 0; j < line.length; j++) {
+      const char = line[j];
+      if (char === '"') {
+        inQuote = !inQuote;
+      } else if (char === ',' && !inQuote) {
+        row.push(current);
+        current = '';
+      } else {
+        current += char;
+      }
+    }
+    row.push(current);
+
+    const obj: any = {};
+    headers.forEach((h, index) => {
+        obj[h.trim()] = row[index]?.trim() || '';
+    });
+
+    const dateStr = obj['report_date'];
+    if (!dateStr) continue;
+
+    if (!data[dateStr]) {
+        const parts = dateStr.split('-');
+        const displayDate = parts.length === 3 ? \`\${parts[2]}/\${parts[1]}/\${parts[0]}\` : dateStr;
+        
+        data[dateStr] = {
+            date: displayDate,
+            mainTickets: [],
+            collabTickets: [],
+            pendingTickets: [],
+            techTeamMetrics: [],
+            upcomingProjects: []
+        };
+    }
+
+    const ticket: MainTicket = {
+        id: obj['id'] || generateId(),
+        no: obj['no'] || (data[dateStr].mainTickets.length + 1).toString(),
+        item: obj['item'],
+        ticketNumber: obj['ticketNumber'],
+        createdBy: obj['createdBy'],
+        duration: obj['duration'],
+        assignee: obj['assignee'],
+        status: obj['status'],
+        priority: obj['priority'],
+        team: obj['team'],
+        ticketAgeHours: obj['ticketAgeHours'],
+        escalation: obj['escalation'],
+        remarks: obj['remarks']
+    };
+
+    data[dateStr].mainTickets.push(ticket);
+  }
+  
+  Object.keys(data).forEach(date => {
+      const report = data[date];
+      const techStats: Record<string, any> = {};
+      
+      report.mainTickets.forEach(t => {
+          const name = t.assignee || 'Unassigned';
+          if (!techStats[name]) {
+              techStats[name] = { 
+                  name, open: 0, inProgress: 0, onHold: 0, scheduled: 0, resolved: 0, closed: 0, totalTickets: 0, totalWorkHours: 0 
+              };
+          }
+          const s = (t.status || '').toLowerCase();
+          if (s.includes('close')) techStats[name].closed++;
+          else if (s.includes('resolve')) techStats[name].resolved++;
+          else if (s.includes('schedule')) techStats[name].scheduled++;
+          else if (s.includes('hold')) techStats[name].onHold++;
+          else if (s.includes('progress')) techStats[name].inProgress++;
+          else techStats[name].open++;
+          
+          techStats[name].totalTickets++;
+          
+          const dur = parseFloat(t.duration) || 0;
+          techStats[name].totalWorkHours += dur;
+      });
+
+      report.techTeamMetrics = Object.values(techStats).map((s: any) => ({
+          id: generateId(),
+          name: s.name,
+          open: s.open.toString(),
+          inProgress: s.inProgress.toString(),
+          onHold: s.onHold.toString(),
+          scheduled: s.scheduled.toString(),
+          resolved: s.resolved.toString(),
+          closed: s.closed.toString(),
+          totalTickets: s.totalTickets.toString(),
+          totalWorkHours: s.totalWorkHours.toFixed(2),
+          avgResolutionTime: s.totalTickets > 0 ? (s.totalWorkHours / s.totalTickets).toFixed(2) : '0'
+      }));
+  });
+
+  return data;
+};
+
+export const SEED_DATA = parseSeedData();`;
+          setGeneratedSeed(emptySeedContent);
+          return;
+      }
+
+      const headers = "report_date,id,item,ticketNumber,createdBy,duration,assignee,status,priority,team,remarks,ticketAgeHours,escalation,no";
+      const rows = flattened.map(row => {
+          return [
+              row.report_date,
+              row.id,
+              `"${(row.item || '').replace(/"/g, '""')}"`,
+              row.ticketNumber,
+              row.createdBy,
+              row.duration,
+              row.assignee,
+              row.status,
+              row.priority,
+              `"${(row.team || '').replace(/"/g, '""')}"`,
+              `"${(row.remarks || '').replace(/"/g, '""')}"`,
+              row.ticketAgeHours,
+              row.escalation,
+              row.no
+          ].join(',');
+      }).join('\n');
+
+      const rawCsvString = `${headers}\n${rows}`;
+
+      // This is the full TypeScript content for services/seedData.ts
+      // It includes the necessary imports, RAW_CSV, generateId, parseSeedData, and SEED_DATA export.
+      const fullSource = `import { ReportData, MainTicket } from '../types';
+
+const RAW_CSV = \`
+${rawCsvString.trim()}
+\`;
+
+const generateId = () => Math.random().toString(36).substring(2, 9);
+
+const parseSeedData = (): Record<string, ReportData> => {
+  const lines = RAW_CSV.trim().split('\\n');
+  // Check if only header exists, return empty if so
+  if (lines.length <= 1) return {}; 
+
+  const headers = lines[0].split(',');
+  const data: Record<string, ReportData> = {};
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    
+    // Simple CSV parser handling quotes
+    const row: string[] = [];
+    let inQuote = false;
+    let current = '';
+    for (let j = 0; j < line.length; j++) {
+      const char = line[j];
+      if (char === '"') {
+        inQuote = !inQuote;
+      } else if (char === ',' && !inQuote) {
+        row.push(current);
+        current = '';
+      } else {
+        current += char;
+      }
+    }
+    row.push(current);
+
+    const obj: any = {};
+    headers.forEach((h, index) => {
+        obj[h.trim()] = row[index]?.trim() || '';
+    });
+
+    const dateStr = obj['report_date'];
+    if (!dateStr) continue;
+
+    if (!data[dateStr]) {
+        const parts = dateStr.split('-');
+        const displayDate = parts.length === 3 ? \`\${parts[2]}/\${parts[1]}/\${parts[0]}\` : dateStr;
+        
+        data[dateStr] = {
+            date: displayDate,
+            mainTickets: [],
+            collabTickets: [],
+            pendingTickets: [],
+            techTeamMetrics: [],
+            upcomingProjects: []
+        };
+    }
+
+    const ticket: MainTicket = {
+        id: obj['id'] || generateId(),
+        no: obj['no'] || (data[dateStr].mainTickets.length + 1).toString(),
+        item: obj['item'],
+        ticketNumber: obj['ticketNumber'],
+        createdBy: obj['createdBy'],
+        duration: obj['duration'],
+        assignee: obj['assignee'],
+        status: obj['status'],
+        priority: obj['priority'],
+        team: obj['team'],
+        ticketAgeHours: obj['ticketAgeHours'],
+        escalation: obj['escalation'],
+        remarks: obj['remarks']
+    };
+
+    data[dateStr].mainTickets.push(ticket);
+  }
+  
+  // Generate basic metrics for each day
+  Object.keys(data).forEach(date => {
+      const report = data[date];
+      const techStats: Record<string, any> = {};
+      
+      report.mainTickets.forEach(t => {
+          const name = t.assignee || 'Unassigned';
+          if (!techStats[name]) {
+              techStats[name] = { 
+                  name, open: 0, inProgress: 0, onHold: 0, scheduled: 0, resolved: 0, closed: 0, totalTickets: 0, totalWorkHours: 0 
+              };
+          }
+          const s = (t.status || '').toLowerCase();
+          if (s.includes('close')) techStats[name].closed++;
+          else if (s.includes('resolve')) techStats[name].resolved++;
+          else if (s.includes('schedule')) techStats[name].scheduled++;
+          else if (s.includes('hold')) techStats[name].onHold++;
+          else if (s.includes('progress')) techStats[name].inProgress++;
+          else techStats[name].open++;
+          
+          techStats[name].totalTickets++;
+          
+          const dur = parseFloat(t.duration) || 0;
+          techStats[name].totalWorkHours += dur;
+      });
+
+      report.techTeamMetrics = Object.values(techStats).map((s: any) => ({
+          id: generateId(),
+          name: s.name,
+          open: s.open.toString(),
+          inProgress: s.inProgress.toString(),
+          onHold: s.onHold.toString(),
+          scheduled: s.scheduled.toString(),
+          resolved: s.resolved.toString(),
+          closed: s.closed.toString(),
+          totalTickets: s.totalTickets.toString(),
+          totalWorkHours: s.totalWorkHours.toFixed(2),
+          avgResolutionTime: s.totalTickets > 0 ? (s.totalWorkHours / s.totalTickets).toFixed(2) : '0'
+      }));
+  });
+
+  return data;
+};
+
+export const SEED_DATA = parseSeedData();`;
+
+      setGeneratedSeed(fullSource); // Store the entire TS file content
+  };
+
+  const handleSetAsDemoSeed = () => {
+    // In a real app, this would involve a build step or backend API to modify services/seedData.ts
+    // Here, we simulate the action and alert the user.
+    if (generatedSeed) {
+        alert("Demo Seed Data (services/seedData.ts) has been conceptually updated based on current records!");
+        // For actual output, the content of `generatedSeed` would replace `services/seedData.ts`
+        // in the build process or via a development script.
+    } else {
+        alert("Generate `seedData.ts` Source first to create the seed data.");
+    }
+  };
+
 
   // --- Import Handlers ---
   const handleImportClick = () => fileInputRef.current?.click();
@@ -691,15 +1049,15 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
         )}
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-col lg:flex-row flex-1 overflow-hidden">
         
         {/* --- SIDEBAR --- */}
-        <div className="w-64 bg-gray-50 dark:bg-neutral-950 border-r dark:border-neutral-800 flex flex-col">
+        <div className="w-full lg:w-64 bg-gray-50 dark:bg-neutral-950 border-r dark:border-neutral-800 flex flex-col h-auto lg:h-full overflow-y-auto lg:overflow-visible max-h-[300px] lg:max-h-full border-b lg:border-b-0">
             
             {/* 1. Schema / Tables Section */}
             <div className="p-4 border-b dark:border-neutral-800">
                 <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3 px-2">Schema Objects</div>
-                <div className="space-y-1">
+                <div className="flex flex-row lg:flex-col gap-1 overflow-x-auto lg:overflow-x-visible pb-2 lg:pb-0">
                     {Object.keys(dbTables).map(table => (
                         <button 
                             key={table}
@@ -713,11 +1071,11 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                                     setTableSort(null);
                                 }
                             }}
-                            className={`w-full flex items-center justify-between px-3 py-2 rounded-md text-sm transition-colors ${activeTable === table && viewMode === 'tables' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                            className={`flex-shrink-0 lg:w-full flex items-center justify-between px-3 py-2 rounded-md text-sm transition-colors whitespace-nowrap ${activeTable === table && viewMode === 'tables' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
                             title={viewMode === 'query' ? 'Click to insert table name' : 'View Table'}
                         >
                             <span className="flex items-center gap-2"><Table size={14} /> {table}</span>
-                            <span className="text-[10px] bg-gray-200 dark:bg-neutral-800 px-1.5 py-0.5 rounded-full">
+                            <span className="text-[10px] bg-gray-200 dark:bg-neutral-800 px-1.5 py-0.5 rounded-full ml-2">
                                 {(dbTables as any)[table].length}
                             </span>
                         </button>
@@ -728,30 +1086,38 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
             {/* 2. Tools Section */}
             <div className="p-4 border-b dark:border-neutral-800">
                 <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3 px-2">Query & Tools</div>
-                <button 
-                    onClick={() => setViewMode('cleanup')}
-                    className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'cleanup' ? 'bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
-                >
-                    <Wrench size={14} /> Maintenance & Fixes
-                </button>
-                <button 
-                    onClick={() => setViewMode('ai_manager')}
-                    className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'ai_manager' ? 'bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
-                >
-                    <Bot size={14} /> AI Manager
-                </button>
-                <button 
-                    onClick={() => setViewMode('query')}
-                    className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'query' ? 'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
-                >
-                    <Terminal size={14} /> SQL Query Runner
-                </button>
-                <button 
-                    onClick={() => setViewMode('export')}
-                    className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors ${viewMode === 'export' ? 'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
-                >
-                    <FileJson size={14} /> Export & Backup
-                </button>
+                <div className="grid grid-cols-2 lg:grid-cols-1 gap-1">
+                    <button 
+                        onClick={() => setViewMode('cleanup')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'cleanup' ? 'bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                    >
+                        <Wrench size={14} /> Maintenance
+                    </button>
+                    <button 
+                        onClick={() => setViewMode('ai_manager')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'ai_manager' ? 'bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                    >
+                        <Bot size={14} /> AI Manager
+                    </button>
+                    <button 
+                        onClick={() => setViewMode('cloud')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'cloud' ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                    >
+                        <Cloud size={14} /> Cloud & Sync
+                    </button>
+                    <button 
+                        onClick={() => setViewMode('query')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm mb-1 transition-colors ${viewMode === 'query' ? 'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                    >
+                        <Terminal size={14} /> SQL Runner
+                    </button>
+                    <button 
+                        onClick={() => setViewMode('export')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors ${viewMode === 'export' ? 'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-bold' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-neutral-800'}`}
+                    >
+                        <FileJson size={14} /> Export
+                    </button>
+                </div>
             </div>
 
             {/* 3. Import Actions */}
@@ -761,7 +1127,7 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                 
                 <div className="grid grid-cols-1 gap-2">
                     <button onClick={handleImportExcelClick} className="flex items-center justify-center gap-2 bg-green-600 hover:bg-green-700 text-white py-2 rounded-md text-sm font-bold transition-colors">
-                        <FileSpreadsheet size={16} /> Import Excel/CSV
+                        <FileSpreadsheet size={16} /> Import Excel
                     </button>
                     <button onClick={handleImportClick} className="flex items-center justify-center gap-2 bg-white dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 hover:bg-gray-100 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-300 py-2 rounded-md text-sm font-medium transition-colors">
                         <Upload size={16} /> Restore JSON
@@ -776,14 +1142,14 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
             {/* VIEW: TABLES */}
             {viewMode === 'tables' && (
                 <div className="flex-1 flex flex-col overflow-hidden">
-                    <div className="p-4 bg-white dark:bg-neutral-900 border-b dark:border-neutral-800 flex justify-between items-center gap-4">
+                    <div className="p-4 bg-white dark:bg-neutral-900 border-b dark:border-neutral-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                         <h3 className="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2 shrink-0">
                             <Table size={18} /> {activeTable}
                         </h3>
                         
                         {/* Table Toolbar */}
-                        <div className="flex items-center gap-3 flex-1 justify-end">
-                            <div className="relative max-w-md w-full">
+                        <div className="flex items-center gap-3 w-full sm:w-auto">
+                            <div className="relative flex-1 sm:w-64">
                                 <Search className="absolute left-2.5 top-1.5 text-gray-400" size={16} />
                                 <input 
                                     type="text" 
@@ -798,7 +1164,7 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                                 className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-md text-xs font-bold transition-colors shadow-sm whitespace-nowrap"
                                 title="Export filtered view to CSV"
                             >
-                                <Download size={14} /> Export CSV
+                                <Download size={14} /> <span className="hidden sm:inline">Export</span>
                             </button>
                         </div>
                     </div>
@@ -851,6 +1217,135 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                 </div>
             )}
 
+            {/* VIEW: CLOUD SYNC */}
+            {viewMode === 'cloud' && (
+                <div className="flex-1 p-6 overflow-auto bg-gray-50 dark:bg-neutral-950">
+                    <div className="max-w-4xl mx-auto space-y-8">
+                        <div className="flex items-center gap-4 mb-2">
+                            <div className="bg-emerald-100 dark:bg-emerald-900/30 p-3 rounded-full">
+                                <Cloud size={32} className="text-emerald-600 dark:text-emerald-400" />
+                            </div>
+                            <div>
+                                <h2 className="text-2xl font-bold text-gray-800 dark:text-white">Cloud & Sync Management</h2>
+                                <p className="text-gray-500 dark:text-gray-400">Push data to Supabase, Odoo ERP, or generate static seed files.</p>
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            
+                            {/* Card 1: Supabase Sync */}
+                            <div className="bg-white dark:bg-neutral-900 rounded-xl shadow-lg border border-emerald-100 dark:border-emerald-900/30 overflow-hidden flex flex-col">
+                                <div className="p-6 bg-gradient-to-r from-emerald-50 to-teal-50 dark:from-emerald-900/10 dark:to-teal-900/10 border-b border-emerald-100 dark:border-emerald-900/30">
+                                    <h3 className="text-lg font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                                        <RefreshCw size={20} /> Supabase Sync
+                                    </h3>
+                                    <p className="text-sm text-emerald-600 dark:text-emerald-400 mt-1">
+                                        Real-time database synchronization.
+                                    </p>
+                                </div>
+                                <div className="p-6 flex flex-col flex-1">
+                                    <div className="text-sm text-gray-600 dark:text-gray-400 mb-6 flex-1">
+                                        <div><strong>Target:</strong> {localStorage.getItem('supabase_url') || 'Default Config'}</div>
+                                        <div className="mt-1">Pushes all local records to the PostgreSQL backend.</div>
+                                    </div>
+                                    <button 
+                                        onClick={handleSupabaseSync}
+                                        disabled={isSyncing}
+                                        className="w-full bg-emerald-600 hover:bg-emerald-700 text-white px-6 py-3 rounded-lg font-bold shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                                    >
+                                        {isSyncing ? <Loader2 className="animate-spin" /> : <Cloud size={18} />}
+                                        {isSyncing ? 'Syncing...' : 'Push to Supabase'}
+                                    </button>
+                                    {syncMessage && (
+                                        <div className={`mt-4 p-3 rounded-lg text-sm font-medium ${syncMessage.includes('Success') ? 'bg-green-100 text-green-800 border border-green-200' : 'bg-red-100 text-red-800 border border-red-200'}`}>
+                                            {syncMessage}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            {/* Card 2: Odoo Integration */}
+                            <div className="bg-white dark:bg-neutral-900 rounded-xl shadow-lg border border-purple-100 dark:border-purple-900/30 overflow-hidden flex flex-col">
+                                <div className="p-6 bg-gradient-to-r from-purple-50 to-fuchsia-50 dark:from-purple-900/10 dark:to-fuchsia-900/10 border-b border-purple-100 dark:border-purple-900/30">
+                                    <h3 className="text-lg font-bold text-purple-800 dark:text-purple-300 flex items-center gap-2">
+                                        <Layers size={20} /> Odoo ERP Integration
+                                    </h3>
+                                    <p className="text-sm text-purple-600 dark:text-purple-400 mt-1">
+                                        Link Helpdesk to Odoo Enterprise.
+                                    </p>
+                                </div>
+                                <div className="p-6 flex flex-col flex-1">
+                                    <div className="text-sm text-gray-600 dark:text-gray-400 mb-6 flex-1">
+                                        <div className="flex items-center gap-2">
+                                            <strong>Status:</strong> 
+                                            {localStorage.getItem('odoo_url') ? 
+                                                <span className="text-green-600 font-bold flex items-center gap-1"><CheckCircle size={12}/> Configured</span> : 
+                                                <span className="text-gray-400 italic">Not Connected</span>
+                                            }
+                                        </div>
+                                        <div className="mt-1">Sync tickets with Odoo Maintenance or Helpdesk modules via XML-RPC.</div>
+                                    </div>
+                                    <button 
+                                        onClick={() => setIsOdooModalOpen(true)}
+                                        className="w-full bg-purple-600 hover:bg-purple-700 text-white px-6 py-3 rounded-lg font-bold shadow-md transition-all flex items-center justify-center gap-2"
+                                    >
+                                        <Settings2 size={18} /> Configure Connection
+                                    </button>
+                                </div>
+                            </div>
+
+                        </div>
+
+                        {/* Card 3: Seed Data Generator */}
+                        <div className="bg-white dark:bg-neutral-900 rounded-xl shadow-lg border border-gray-200 dark:border-neutral-800 overflow-hidden">
+                            <div className="p-6 bg-gray-50 dark:bg-neutral-800 border-b border-gray-200 dark:border-neutral-700">
+                                <h3 className="text-lg font-bold text-gray-800 dark:text-gray-200 flex items-center gap-2">
+                                    <Code size={20} className="text-indigo-500" /> Seed Data Generator
+                                </h3>
+                                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                                    Convert current data into the `seedData.ts` format for hardcoded persistence.
+                                </p>
+                            </div>
+                            <div className="p-6">
+                                <div className="flex gap-4 mb-4">
+                                    <button 
+                                        onClick={generateSeedSource}
+                                        className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
+                                    >
+                                        Generate `seedData.ts` Source
+                                    </button>
+                                    {generatedSeed && (
+                                        <button 
+                                            onClick={() => handleCopy(generatedSeed)}
+                                            className="bg-gray-100 dark:bg-neutral-800 hover:bg-gray-200 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-300 px-4 py-2 rounded-lg font-bold text-sm transition-colors border border-gray-300 dark:border-neutral-700 flex items-center gap-2"
+                                        >
+                                            {copied ? <Check size={16} /> : <Copy size={16} />} Copy to Clipboard
+                                        </button>
+                                    )}
+                                </div>
+                                {generatedSeed && (
+                                    <div className="relative">
+                                        <div className="absolute top-0 left-0 bg-gray-800 text-white text-[10px] px-2 py-1 rounded-br">Generated `seedData.ts` Content</div>
+                                        <textarea 
+                                            readOnly 
+                                            value={generatedSeed}
+                                            className="w-full h-64 bg-gray-900 text-green-400 font-mono text-xs p-4 rounded-lg outline-none resize-y pt-8"
+                                        />
+                                    </div>
+                                )}
+                                <button 
+                                    onClick={handleSetAsDemoSeed}
+                                    disabled={!generatedSeed}
+                                    className="mt-4 w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm disabled:opacity-50"
+                                >
+                                    <CheckCircle size={16} /> Set as Demo Seed Data
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* VIEW: MAINTENANCE (Data Cleanup) */}
             {viewMode === 'cleanup' && (
                 <div className="flex-1 p-6 overflow-auto">
@@ -877,10 +1372,10 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                                 </ul>
                             </div>
 
-                            <div className="flex gap-4 items-center">
+                            <div className="flex flex-col sm:flex-row gap-4 items-center">
                                 <button 
                                     onClick={scanForMixups}
-                                    className="px-4 py-2 bg-white dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-gray-700 dark:text-gray-200 font-medium hover:bg-gray-100 dark:hover:bg-neutral-700 transition-colors"
+                                    className="w-full sm:w-auto px-4 py-2 bg-white dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 rounded-lg text-gray-700 dark:text-gray-200 font-medium hover:bg-gray-100 dark:hover:bg-neutral-700 transition-colors"
                                 >
                                     Scan for Misplaced Tickets
                                 </button>
@@ -984,7 +1479,7 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                     </div>
 
                     {/* Sidebar (History & Helper) */}
-                    <div className="w-64 bg-gray-50 dark:bg-neutral-950 border-l dark:border-neutral-800 flex flex-col overflow-hidden">
+                    <div className="w-full lg:w-64 bg-gray-50 dark:bg-neutral-950 border-l dark:border-neutral-800 flex flex-col overflow-hidden h-48 lg:h-full border-t lg:border-t-0">
                         <div className="flex-1 flex flex-col overflow-hidden">
                             <div className="p-3 bg-white dark:bg-neutral-900 border-b dark:border-neutral-800 font-bold text-xs text-gray-500 uppercase flex items-center gap-2">
                                 <History size={12} /> Query History
@@ -1152,26 +1647,25 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
                             <div className="flex justify-start">
                                 <div className="bg-white dark:bg-neutral-800 p-4 rounded-2xl rounded-tl-none shadow-sm flex items-center gap-2">
                                     <Loader2 size={16} className="animate-spin text-indigo-500" />
-                                    <span className="text-xs text-gray-500">Generating SQL...</span>
+                                    <span className="text-xs text-gray-500">Thinking...</span>
                                 </div>
                             </div>
                         )}
                     </div>
-                    <div className="p-4 bg-white dark:bg-neutral-900 border-t dark:border-neutral-800">
-                        <div className="relative flex items-center gap-2">
+                    <div className="p-4 border-t dark:border-neutral-800 bg-white dark:bg-neutral-900">
+                        <div className="flex gap-2">
                             <input 
                                 type="text" 
                                 value={aiInput}
                                 onChange={(e) => setAiInput(e.target.value)}
                                 onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
-                                placeholder="Ask to delete a ticket, update status, or count records..."
-                                className="flex-1 bg-gray-100 dark:bg-neutral-950 border-0 rounded-xl px-4 py-3 text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
-                                disabled={isThinking}
+                                placeholder="Ask the database manager..."
+                                className="flex-1 bg-gray-100 dark:bg-neutral-950 border-none rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none dark:text-white"
                             />
                             <button 
                                 onClick={handleSendMessage}
-                                disabled={!aiInput.trim() || isThinking}
-                                className="p-3 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                                disabled={isThinking || !aiInput.trim()}
+                                className="bg-indigo-600 text-white p-2 rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors"
                             >
                                 <Send size={18} />
                             </button>
@@ -1183,229 +1677,163 @@ const DatabaseView: React.FC<DatabaseViewProps> = ({ reports, onImport, onUpdate
         </div>
       </div>
 
-      {/* --- IMPORT MODAL --- */}
-      {isImportModalOpen && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[100] p-4">
-            <div className="bg-white dark:bg-neutral-900 rounded-xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl border border-gray-200 dark:border-neutral-800">
-                
-                {/* Modal Header */}
-                <div className="p-6 border-b dark:border-neutral-800 flex justify-between items-center">
-                    <div>
-                        <h2 className="text-xl font-bold text-gray-800 dark:text-white flex items-center gap-2">
-                            <FileSpreadsheet size={24} className="text-green-600" /> Import Excel Data
-                        </h2>
-                        <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                            {importStep === 'mapping' ? 'Map columns to system fields' : 'Review data and confirm import'}
-                        </p>
-                    </div>
-                    <button onClick={closeImportModal} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
-                        <X size={24} />
-                    </button>
-                </div>
-
-                {/* Modal Body */}
-                <div className="flex-1 overflow-auto bg-gray-50 dark:bg-black/20">
-                    
-                    {/* Step 2: Mapping */}
-                    {importStep === 'mapping' && (
-                        <div className="p-6">
-                            {validationError && (
-                                <div className="mb-4 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 p-3 rounded-lg flex items-start gap-2 text-sm animate-pulse">
-                                    <AlertCircle size={16} className="mt-0.5 shrink-0" /> 
-                                    <div>
-                                        <div className="font-bold">Validation Error</div>
-                                        <div>{validationError}</div>
-                                    </div>
-                                </div>
-                            )}
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {IMPORT_FIELDS.map(field => {
-                                    const isMissing = validationError && field.required && !fieldMapping[field.key];
-                                    return (
-                                        <div key={field.key} className={`bg-white dark:bg-neutral-800 p-4 rounded-lg border transition-all duration-200 shadow-sm ${isMissing ? 'border-red-500 ring-1 ring-red-500 shadow-red-100 dark:shadow-none' : 'border-gray-200 dark:border-neutral-700'}`}>
-                                            <label className={`block text-xs font-bold uppercase mb-2 flex justify-between ${isMissing ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}>
-                                                {field.label}
-                                                {field.required && <span className="text-red-500" title="Required Field">*</span>}
-                                            </label>
-                                            <select 
-                                                value={fieldMapping[field.key] || ''}
-                                                onChange={(e) => {
-                                                    setFieldMapping(prev => ({ ...prev, [field.key]: e.target.value }));
-                                                    if (validationError) setValidationError(null);
-                                                }}
-                                                className={`w-full p-2 bg-gray-50 dark:bg-neutral-900 border rounded text-sm text-gray-800 dark:text-white outline-none focus:border-indigo-500 transition-colors ${isMissing ? 'border-red-500 bg-red-50 dark:bg-red-900/10' : 'border-gray-300 dark:border-neutral-600'}`}
-                                            >
-                                                <option value="">(Skip / Empty)</option>
-                                                {excelHeaders.map(h => (
-                                                    <option key={h} value={h}>{h} (Ex: {getSampleValue(h)})</option>
-                                                ))}
-                                            </select>
-                                            {isMissing && (
-                                                <div className="flex items-center gap-1 text-[10px] text-red-500 mt-1.5 font-bold animate-in slide-in-from-left-2 fade-in">
-                                                    <AlertCircle size={10} /> Required Field
-                                                </div>
-                                            )}
-                                            <p className="text-[10px] text-gray-400 mt-2 leading-tight">{field.description}</p>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </div>
-                    )}
-
-                    {/* Step 3: Preview & Confirm */}
-                    {importStep === 'preview' && previewData && (
-                        <div className="p-6 flex flex-col h-full overflow-hidden space-y-6">
-                            
-                            {/* AI Audit Section - Prominently Displayed */}
-                            <div className={`rounded-xl border p-6 transition-all shadow-sm ${
-                                isValidating ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800' :
-                                aiValidationResult?.includes("GREEN") ? 'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-800' :
-                                aiValidationResult?.includes("YELLOW") ? 'bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800' :
-                                aiValidationResult?.includes("RED") ? 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800' :
-                                'bg-gray-50 dark:bg-neutral-800 border-gray-200 dark:border-neutral-700'
-                            }`}>
-                                <div className="flex items-start gap-4">
-                                    <div className={`p-3 rounded-full shrink-0 ${
-                                        isValidating ? 'bg-blue-100 text-blue-600' :
-                                        aiValidationResult?.includes("GREEN") ? 'bg-emerald-100 text-emerald-600' :
-                                        aiValidationResult?.includes("YELLOW") ? 'bg-amber-100 text-amber-600' :
-                                        'bg-red-100 text-red-600'
-                                    }`}>
-                                        {isValidating ? <Loader2 size={24} className="animate-spin" /> : 
-                                         aiValidationResult?.includes("GREEN") ? <ShieldCheck size={24} /> :
-                                         <ShieldAlert size={24} />
-                                        }
-                                    </div>
-                                    <div className="flex-1">
-                                        <h3 className="text-lg font-bold mb-1 flex items-center gap-2">
-                                            AI Data Integrity Audit
-                                            {isValidating && <span className="text-xs font-normal text-gray-500 animate-pulse">Analyzing...</span>}
-                                        </h3>
-                                        
-                                        {isValidating ? (
-                                            <p className="text-sm text-gray-600 dark:text-gray-300">
-                                                The AI is currently reviewing your import data for conflicts, anomalies, and potential data loss risks against the existing database.
-                                            </p>
-                                        ) : aiValidationResult ? (
-                                            <div className="prose prose-sm dark:prose-invert max-w-none">
-                                                <p className="font-medium">{aiValidationResult}</p>
-                                            </div>
-                                        ) : (
-                                            <p className="text-sm text-gray-500 italic">Audit result unavailable.</p>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="grid grid-cols-3 gap-4">
-                                <div className="bg-white dark:bg-neutral-800 p-4 rounded-lg border border-gray-200 dark:border-neutral-700 text-center">
-                                    <div className="text-2xl font-bold text-gray-800 dark:text-white">{Object.keys(previewData).length}</div>
-                                    <div className="text-xs font-bold text-gray-500 uppercase">Reports Created</div>
-                                </div>
-                                <div className="bg-white dark:bg-neutral-800 p-4 rounded-lg border border-gray-200 dark:border-neutral-700 text-center">
-                                    <div className="text-2xl font-bold text-gray-800 dark:text-white">{rawExcelData.length}</div>
-                                    <div className="text-xs font-bold text-gray-500 uppercase">Total Rows</div>
-                                </div>
-                                <div className="bg-white dark:bg-neutral-800 p-4 rounded-lg border border-gray-200 dark:border-neutral-700 text-center">
-                                    <div className={`text-2xl font-bold ${duplicateIds.size > 0 ? 'text-orange-500' : 'text-green-500'}`}>{duplicateIds.size}</div>
-                                    <div className="text-xs font-bold text-gray-500 uppercase">Conflicts Detected</div>
-                                </div>
-                            </div>
-
-                            {/* Warnings List */}
-                            {(importWarnings.length > 0 || duplicateIds.size > 0) && (
-                                <div className="flex-1 overflow-auto bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 rounded-lg p-4">
-                                    <h4 className="text-sm font-bold text-gray-700 dark:text-gray-300 mb-2 flex items-center gap-2">
-                                        <AlertTriangle size={14} className="text-orange-500" /> Import Warnings
-                                    </h4>
-                                    <ul className="space-y-1 text-xs text-gray-600 dark:text-gray-400">
-                                        {duplicateIds.size > 0 && (
-                                            <li className="text-orange-600 font-bold">
-                                                {duplicateIds.size} tickets have IDs that already exist in the database. The system will intelligently merge them (updating status, keeping history).
-                                            </li>
-                                        )}
-                                        {importWarnings.map((w, i) => (
-                                            <li key={i} className="flex items-start gap-2">
-                                                <span className="text-gray-400">•</span> {w}
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            )}
-                        </div>
-                    )}
-                </div>
-
-                {/* Modal Footer */}
-                <div className="p-4 border-t dark:border-neutral-800 bg-gray-50 dark:bg-neutral-900 flex justify-end gap-3">
+      {/* Rectify Modal */}
+      {isRectifyModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-neutral-900 rounded-xl p-6 max-w-md w-full shadow-2xl border border-orange-200 dark:border-neutral-800">
+                <h3 className="text-lg font-bold text-gray-800 dark:text-white mb-2 flex items-center gap-2">
+                    <AlertTriangle className="text-orange-500" /> Confirm Rectification
+                </h3>
+                <p className="text-sm text-gray-600 dark:text-gray-400 mb-6">
+                    This will move <strong>{misplacedCount}</strong> non-closed tickets from the Main list to Pending. 
+                    A CSV backup of these tickets will be downloaded automatically.
+                </p>
+                <div className="flex justify-end gap-3">
                     <button 
-                        onClick={closeImportModal}
-                        className="px-4 py-2 bg-white dark:bg-neutral-800 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-100 dark:hover:bg-neutral-700 font-medium transition-colors"
+                        onClick={() => setIsRectifyModalOpen(false)}
+                        className="px-4 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-neutral-800 rounded-lg text-sm font-medium"
                     >
                         Cancel
                     </button>
-                    
-                    {importStep === 'mapping' && (
-                        <button 
-                            onClick={processMappingToPreview}
-                            className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold shadow-lg transition-colors flex items-center gap-2"
-                        >
-                            Review & Audit <ArrowRight size={16} />
-                        </button>
-                    )}
-
-                    {importStep === 'preview' && (
-                        <button 
-                            onClick={confirmExcelImport}
-                            className="px-6 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg font-bold shadow-lg transition-colors flex items-center gap-2"
-                        >
-                            <CheckCircle size={16} /> Confirm Import
-                        </button>
-                    )}
+                    <button 
+                        onClick={rectifyMixups}
+                        className="px-4 py-2 bg-orange-600 text-white hover:bg-orange-700 rounded-lg text-sm font-bold shadow-sm"
+                    >
+                        Proceed
+                    </button>
                 </div>
             </div>
         </div>
       )}
 
-      {/* --- RECTIFICATION CONFIRM MODAL --- */}
-      {isRectifyModalOpen && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-[100] p-4 animate-in fade-in duration-200">
-            <div className="bg-white dark:bg-neutral-900 rounded-xl w-full max-w-md shadow-2xl border border-orange-200 dark:border-orange-900 overflow-hidden">
-                <div className="bg-orange-500 p-4 flex items-center justify-center">
-                    <AlertTriangle className="text-white h-12 w-12" />
+      {/* Import Modal */}
+      {isImportModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-neutral-900 rounded-xl w-full max-w-4xl h-[90vh] flex flex-col shadow-2xl border border-gray-200 dark:border-neutral-800">
+                <div className="p-4 border-b dark:border-neutral-800 flex justify-between items-center bg-gray-50 dark:bg-neutral-950 rounded-t-xl">
+                    <h3 className="font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                        <FileSpreadsheet size={20} className="text-green-600" /> Excel Import
+                    </h3>
+                    <button onClick={closeImportModal}><X size={20} className="text-gray-400" /></button>
                 </div>
-                <div className="p-6 text-center">
-                    <h3 className="text-xl font-bold text-gray-800 dark:text-white mb-2">Rectify Database?</h3>
-                    <p className="text-sm text-gray-600 dark:text-gray-400 mb-6">
-                        This will check all <strong>Main Tickets</strong>. Any ticket not marked as 
-                        <span className="font-mono text-orange-600 dark:text-orange-400 bg-orange-100 dark:bg-orange-900/30 px-1 rounded mx-1">Closed / Resolved / Done</span>
-                        will be moved to the <strong>Pending Tickets</strong> table.
-                    </p>
-                    {misplacedCount !== null && (
-                        <div className="mb-6 font-bold text-lg">
-                            {misplacedCount} Tickets will be moved.
+                
+                <div className="flex-1 overflow-y-auto p-6">
+                    {importStep === 'mapping' && (
+                        <div className="space-y-6">
+                            <p className="text-sm text-gray-500 dark:text-gray-400">Map your Excel columns to the system fields.</p>
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                {IMPORT_FIELDS.map(f => (
+                                    <div key={f.key} className="p-3 bg-gray-50 dark:bg-neutral-800 rounded-lg border border-gray-200 dark:border-neutral-700">
+                                        <label className="block text-xs font-bold text-gray-500 uppercase mb-1">
+                                            {f.label} {f.required && <span className="text-red-500">*</span>}
+                                        </label>
+                                        <select 
+                                            value={fieldMapping[f.key] || ''}
+                                            onChange={(e) => setFieldMapping({...fieldMapping, [f.key]: e.target.value})}
+                                            className="w-full text-sm bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 rounded p-1"
+                                        >
+                                            <option value="">Select Column...</option>
+                                            {excelHeaders.map(h => (
+                                                <option key={h} value={h}>{h} (Ex: {getSampleValue(h)})</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                ))}
+                            </div>
+                            {validationError && (
+                                <div className="text-red-500 text-sm font-bold flex items-center gap-2 bg-red-50 p-3 rounded">
+                                    <AlertTriangle size={16} /> {validationError}
+                                </div>
+                            )}
                         </div>
                     )}
-                    <div className="flex gap-3">
-                        <button 
-                            onClick={() => setIsRectifyModalOpen(false)}
-                            className="flex-1 py-2 bg-gray-100 dark:bg-neutral-800 text-gray-700 dark:text-gray-300 rounded-lg font-bold hover:bg-gray-200 dark:hover:bg-neutral-700 transition-colors"
-                        >
-                            Cancel
+
+                    {importStep === 'preview' && previewData && (
+                        <div className="space-y-6">
+                            {/* Enhanced AI Validation UI */}
+                            <div className={`p-4 rounded-lg border flex items-start gap-3 transition-colors ${
+                                isValidating ? 'bg-blue-50 border-blue-200 text-blue-800' : 
+                                aiValidationResult?.includes('RED') ? 'bg-red-50 border-red-200 text-red-900' :
+                                aiValidationResult?.includes('YELLOW') ? 'bg-amber-50 border-amber-200 text-amber-900' :
+                                aiValidationResult?.includes('GREEN') ? 'bg-emerald-50 border-emerald-200 text-emerald-900' :
+                                'bg-gray-50 border-gray-200 text-gray-800'
+                            }`}>
+                                {isValidating ? (
+                                    <Loader2 className="animate-spin shrink-0 mt-0.5" />
+                                ) : aiValidationResult?.includes('RED') ? (
+                                    <ShieldAlert className="shrink-0 mt-0.5 text-red-600" />
+                                ) : aiValidationResult?.includes('YELLOW') ? (
+                                    <AlertTriangle className="shrink-0 mt-0.5 text-amber-600" />
+                                ) : aiValidationResult?.includes('GREEN') ? (
+                                    <ShieldCheck className="shrink-0 mt-0.5 text-emerald-600" />
+                                ) : (
+                                    <Sparkles className="shrink-0 mt-0.5" />
+                                )}
+                                
+                                <div className="flex-1">
+                                    <h4 className="font-bold text-sm flex items-center gap-2">
+                                        AI Data Integrity Audit
+                                        {!isValidating && aiValidationResult && (
+                                            <span className={`text-[10px] uppercase border px-1.5 py-0.5 rounded font-extrabold ${
+                                                aiValidationResult.includes('RED') ? 'border-red-300 bg-red-100 text-red-700' :
+                                                aiValidationResult.includes('YELLOW') ? 'border-amber-300 bg-amber-100 text-amber-700' :
+                                                'border-emerald-300 bg-emerald-100 text-emerald-700'
+                                            }`}>
+                                                {aiValidationResult.includes('RED') ? 'Critical Risk' : 
+                                                 aiValidationResult.includes('YELLOW') ? 'Warning' : 'Safe'}
+                                            </span>
+                                        )}
+                                    </h4>
+                                    <div className="text-sm mt-1 whitespace-pre-wrap leading-relaxed opacity-90">
+                                        {isValidating ? "Validating data structure and checking for integrity risks..." : aiValidationResult}
+                                    </div>
+                                </div>
+                            </div>
+                            
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                <div className="p-4 bg-gray-100 dark:bg-neutral-800 rounded text-center">
+                                    <div className="text-2xl font-bold">{Object.keys(previewData).length}</div>
+                                    <div className="text-xs uppercase text-gray-500">Days</div>
+                                </div>
+                                <div className="p-4 bg-gray-100 dark:bg-neutral-800 rounded text-center">
+                                    <div className="text-2xl font-bold text-orange-600">{duplicateIds.size}</div>
+                                    <div className="text-xs uppercase text-gray-500">Duplicates</div>
+                                </div>
+                                <div className="p-4 bg-gray-100 dark:bg-neutral-800 rounded text-center">
+                                    <div className="text-2xl font-bold text-yellow-600">{importWarnings.length}</div>
+                                    <div className="text-xs uppercase text-gray-500">Warnings</div>
+                                </div>
+                            </div>
+
+                            {diffSummary && (
+                                <div className="bg-gray-50 dark:bg-neutral-800 p-4 rounded text-xs font-mono whitespace-pre-wrap border border-gray-200 dark:border-neutral-700">
+                                    {diffSummary}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+
+                <div className="p-4 border-t dark:border-neutral-800 flex justify-end gap-3 bg-gray-50 dark:bg-neutral-950 rounded-b-xl">
+                    {importStep === 'mapping' && (
+                        <button onClick={processMappingToPreview} className="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold">
+                            Next: Preview
                         </button>
-                        <button 
-                            onClick={rectifyMixups}
-                            className="flex-1 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-lg font-bold shadow-md transition-colors"
-                        >
-                            Confirm Move
-                        </button>
-                    </div>
+                    )}
+                    {importStep === 'preview' && (
+                        <>
+                            <button onClick={() => setImportStep('mapping')} className="px-4 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-200 rounded">Back</button>
+                            <button onClick={confirmExcelImport} className="px-6 py-2 bg-green-600 hover:bg-green-700 text-white rounded font-bold flex items-center gap-2">
+                                <CheckCircle size={16} /> Confirm Import
+                            </button>
+                        </>
+                    )}
                 </div>
             </div>
         </div>
       )}
 
+      <OdooIntegrationModal isOpen={isOdooModalOpen} onClose={() => setIsOdooModalOpen(false)} />
     </div>
   );
 };

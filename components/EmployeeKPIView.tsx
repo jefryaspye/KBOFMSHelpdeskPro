@@ -56,7 +56,7 @@ const EmployeeKPIView: React.FC<EmployeeKPIViewProps> = ({ reports }) => {
   // --- 1. Extract Unique Technician Names ---
   const technicians = useMemo(() => {
     const techSet = new Set<string>();
-    Object.values(reports).forEach(r => {
+    Object.values(reports).forEach((r: ReportData) => {
       r.techTeamMetrics.forEach(t => {
         if (t.name && t.name !== '-') techSet.add(t.name.trim());
       });
@@ -78,7 +78,7 @@ const EmployeeKPIView: React.FC<EmployeeKPIViewProps> = ({ reports }) => {
   const filteredReports = useMemo(() => {
     const today = new Date(); 
     // Use real date filtering based on report Date string
-    return Object.values(reports).filter(report => {
+    return Object.values(reports).filter((report: ReportData) => {
         // Parse "DD/MM/YYYY" to Date
         const parts = report.date.split('/');
         if (parts.length !== 3) return false;

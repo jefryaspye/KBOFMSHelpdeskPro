@@ -1,13 +1,15 @@
 
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { ReportData, ComplianceAuditResult } from '../types';
-import { getMockReports, mergeReportDatasets } from '../services/Data';
+import { ReportData, ComplianceAuditResult, PmpTask } from '../types';
+import { loadPersistedData, savePersistedData, mergeReportDatasets } from '../services/Data';
+import { setSessionPassphrase, clearSessionPassphrase } from '../utils/security'; // Import new functions
+import { PMP_SEED_DATA } from '../services/pmpSeedData';
 
 interface AppContextType {
   // Auth
   isAuthenticated: boolean;
   currentUser: string;
-  login: (username: string) => void;
+  login: (username: string, passphrase?: string) => void; // Updated to accept optional passphrase
   logout: () => void;
   isDemo: boolean;
   isHR: boolean; // Legacy: Use isReadOnly for C-Suite check
@@ -24,6 +26,10 @@ interface AppContextType {
   updateReport: (date: string, data: ReportData) => void; // Specific update
   importData: (data: Record<string, ReportData>) => void; // Merge import
 
+  // PMP Data
+  pmpTasks: PmpTask[];
+  setPmpTasks: (tasks: PmpTask[]) => void;
+
   // Compliance History
   auditHistory: ComplianceAuditResult[];
   saveAudit: (audit: ComplianceAuditResult) => void;
@@ -31,17 +37,26 @@ interface AppContextType {
   // Theme
   isDarkMode: boolean;
   toggleTheme: () => void;
+
+  // Print Settings
+  printOrientation: 'portrait' | 'landscape';
+  setPrintOrientation: (orientation: 'portrait' | 'landscape') => void;
+
+  // Production Mode
+  isProductionMode: boolean;
+  toggleProductionMode: () => void;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
-const STORAGE_KEY = 'helpdesk_reports_data';
 const AUTH_KEY = 'kbofms_auth_session';
 const ROLE_KEY = 'kbofms_auth_role';
 const GROUP_KEY = 'kbofms_auth_group';
 const DEPT_KEY = 'kbofms_auth_dept';
 const AUDIT_KEY = 'kbofms_audit_history';
+const PMP_KEY = 'kbofms_pmp_tasks';
 const THEME_KEY = 'kbofms_theme';
+const PRODUCTION_MODE_KEY = 'kbofms_production_mode'; // New key for production mode
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   // --- Auth State ---
@@ -52,6 +67,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [userRole, setUserRole] = useState<string>('');
   const [userGroup, setUserGroup] = useState<string>('');
   const [userDepartment, setUserDepartment] = useState<string>('');
+
+  // --- Production Mode State ---
+  const [isProductionMode, setIsProductionMode] = useState<boolean>(() => {
+    const saved = localStorage.getItem(PRODUCTION_MODE_KEY);
+    return saved === 'true'; // Default to false if not set
+  });
+
+  const toggleProductionMode = () => {
+    setIsProductionMode(prev => {
+      const newState = !prev;
+      localStorage.setItem(PRODUCTION_MODE_KEY, String(newState));
+      return newState;
+    });
+  };
 
   useEffect(() => {
     // Try to load from session storage first, then fall back to local storage (persistence)
@@ -92,7 +121,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, []);
 
-  const login = (username: string) => {
+  const login = (username: string, passphrase?: string) => { // Accept optional passphrase
     sessionStorage.setItem(AUTH_KEY, username);
     setCurrentUser(username);
     setIsAuthenticated(true);
@@ -106,6 +135,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         role = 'System Administrator';
         group = 'Administrator Group';
         dept = 'IT Support';
+        if (passphrase) {
+            setSessionPassphrase(passphrase); // Set passphrase for admin session
+        }
     } else if (username === 'HR User') {
         role = 'Human Resources (HR)';
         group = 'C-Suite Group';
@@ -131,6 +163,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     localStorage.removeItem(ROLE_KEY);
     localStorage.removeItem(GROUP_KEY);
     localStorage.removeItem(DEPT_KEY);
+    clearSessionPassphrase(); // Clear encryption passphrase
 
     setIsAuthenticated(false);
     setCurrentUser('');
@@ -142,6 +175,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setCurrentUser(data.name);
       setUserRole(data.role);
       setUserGroup(data.group);
+      // Fix: Use the correct setter for userDepartment
       setUserDepartment(data.department);
       
       sessionStorage.setItem(AUTH_KEY, data.name);
@@ -160,26 +194,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const isHR = userGroup === 'C-Suite Group'; // Map legacy isHR prop to C-Suite group
 
   // --- Reports Data State ---
+  // Initialize state using the Data service's persistent loader
   const [reports, setReportsState] = useState<Record<string, ReportData>>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        return JSON.parse(saved);
-      }
-    } catch (e) {
-      console.error("Failed to load from localStorage:", e);
-    }
-    return getMockReports();
+    return loadPersistedData();
   });
 
-  // Persist Reports
+  // Persist Reports via Data service whenever they change
   useEffect(() => {
     if (isDemo) return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(reports));
-    } catch (e) {
-      console.error("Failed to save to localStorage:", e);
-    }
+    savePersistedData(reports);
   }, [reports, isDemo]);
 
   const setReports = (data: Record<string, ReportData>) => {
@@ -194,6 +217,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const importData = (data: Record<string, ReportData>) => {
       setReportsState(prev => mergeReportDatasets(prev, data));
   };
+  
+  // --- PMP Data State ---
+  const [pmpTasks, setPmpTasks] = useState<PmpTask[]>(() => {
+    try {
+        const saved = localStorage.getItem(PMP_KEY);
+        return saved ? JSON.parse(saved) : PMP_SEED_DATA;
+    } catch (e) {
+        return PMP_SEED_DATA;
+    }
+  });
+  
+  useEffect(() => {
+      if (isDemo) return;
+      localStorage.setItem(PMP_KEY, JSON.stringify(pmpTasks));
+  }, [pmpTasks, isDemo]);
+
 
   // --- Audit History State ---
   const [auditHistory, setAuditHistory] = useState<ComplianceAuditResult[]>(() => {
@@ -232,6 +271,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const toggleTheme = () => setIsDarkMode(prev => !prev);
 
+  // --- Print State ---
+  const [printOrientation, setPrintOrientation] = useState<'portrait' | 'landscape'>('landscape');
+
   return (
     <AppContext.Provider value={{
       isAuthenticated,
@@ -248,10 +290,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setReports,
       updateReport,
       importData,
+      pmpTasks,
+      setPmpTasks,
       auditHistory,
       saveAudit,
       isDarkMode,
-      toggleTheme
+      toggleTheme,
+      printOrientation,
+      setPrintOrientation,
+      isProductionMode, // Expose production mode
+      toggleProductionMode, // Expose toggle function
     }}>
       {children}
     </AppContext.Provider>

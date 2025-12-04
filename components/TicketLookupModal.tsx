@@ -1,5 +1,5 @@
 
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Ticket, Calendar, User, Clock, AlertTriangle, Info } from 'lucide-react';
 import { MainTicket, CollabTicket, PendingTicket, UpcomingProject } from '../types';
 
@@ -44,7 +44,21 @@ const DetailRow = ({ label, value, fullWidth = false }: { label: string, value: 
 );
 
 const TicketLookupModal: React.FC<TicketLookupModalProps> = ({ ticketNumber, date, data, onClose }) => {
-  const { main, collab, pending, projects } = data;
+  
+  // Filter data to match the requested ticket number
+  const filteredData = useMemo(() => {
+      const normalize = (s: string) => s?.toLowerCase().trim() || '';
+      const target = normalize(ticketNumber);
+      
+      return {
+          main: data.main.filter(t => normalize(t.ticketNumber) === target),
+          collab: data.collab.filter(t => normalize(t.ticketNumber) === target),
+          pending: data.pending.filter(t => normalize(t.ticketNumber) === target),
+          projects: data.projects.filter(t => normalize(t.ticketNumber) === target)
+      };
+  }, [data, ticketNumber]);
+
+  const { main, collab, pending, projects } = filteredData;
   const hasRecords = main.length > 0 || collab.length > 0 || pending.length > 0 || projects.length > 0;
 
   return (

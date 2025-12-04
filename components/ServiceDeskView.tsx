@@ -5,12 +5,13 @@ import TableSection from './TableSection';
 import { 
   Plus, Search, FileText, Printer, Download, MessageSquare, 
   Sparkles, Loader2, ChevronDown, Save, Calendar, RefreshCw,
-  Filter, X, Check
+  Filter, X, Check, RectangleHorizontal, RectangleVertical
 } from 'lucide-react';
 import { parseWhatsAppMessage, suggestTicketAssignment } from '../services/geminiService';
 import TicketLookupModal from './TicketLookupModal';
 import MaintenanceModal from './MaintenanceModal';
 import GoogleIntegrationModal from './GoogleIntegrationModal';
+import { useAppContext } from '../context/AppContext';
 
 interface ServiceDeskViewProps {
   reports: Record<string, ReportData>;
@@ -20,7 +21,19 @@ interface ServiceDeskViewProps {
 
 const generateId = () => Math.random().toString(36).substring(2, 9);
 
+const STATUS_OPTIONS = ['Open', 'In Progress', 'Pending', 'Scheduled', 'On Hold', 'Resolved', 'Closed', 'Cancelled'];
+const PENDING_FILTER_OPTIONS = ['Open', 'In Progress', 'On Hold', 'Scheduled', 'Cancelled'];
+const PRIORITY_OPTIONS = ['Low', 'Medium', 'High', 'Critical'];
+
+// Helper to determine if a ticket belongs in Main (Closed/Resolved)
+const isClosedStatus = (status: string) => {
+    if (!status) return false;
+    const s = status.toLowerCase().trim();
+    return s === 'closed' || s === 'resolved';
+};
+
 const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate: initialDate, onUpdateReport }) => {
+  const { printOrientation, setPrintOrientation } = useAppContext();
   const [selectedDate, setSelectedDate] = useState(initialDate);
   
   // --- Local State for Form ---
@@ -68,17 +81,27 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
 
   const technicians = useMemo(() => {
     const techSet = new Set<string>();
-    // Seed with common names
-    ['Jefry', 'Ariff Nordin', 'Syawal', 'Syahmi', 'Faiz', 'Izzat', 'Azri'].forEach(n => techSet.add(n));
     
-    Object.values(reports).forEach(r => {
+    // 1. Pull from Tech Team Metrics (Primary Source)
+    Object.values(reports).forEach((r: ReportData) => {
         r.techTeamMetrics.forEach(t => {
-            if (t.name && t.name !== '-') techSet.add(t.name.trim());
-        });
-        [...r.mainTickets, ...r.collabTickets, ...r.pendingTickets].forEach(t => {
-            if (t.assignee && t.assignee !== 'Unassigned') techSet.add(t.assignee.trim());
+            if (t.name && t.name !== '-' && t.name !== 'Unknown') techSet.add(t.name.trim());
         });
     });
+
+    // 2. Fallback / Historical data support
+    // If list is empty (e.g. fresh app), seed with defaults
+    if (techSet.size === 0) {
+         ['Jefry', 'Ariff Nordin', 'Syawal', 'Syahmi', 'Faiz', 'Izzat', 'Azri'].forEach(n => techSet.add(n));
+    } else {
+        // Also add any names found in tickets that might not be in metrics (historical preservation)
+        Object.values(reports).forEach((r: ReportData) => {
+            [...r.mainTickets, ...r.collabTickets, ...r.pendingTickets].forEach(t => {
+                if (t.assignee && t.assignee !== 'Unassigned') techSet.add(t.assignee.trim());
+            });
+        });
+    }
+
     return Array.from(techSet).sort();
   }, [reports]);
 
@@ -106,18 +129,101 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
       });
   };
 
-  // Special handler to merge filtered updates back to main list
-  const handlePendingUpdate = (updatedSubset: PendingTicket[]) => {
+  // --- Dynamic Row Movement Logic ---
+
+  const handleMainTicketsUpdate = (updatedRows: MainTicket[]) => {
+      const stayInMain: MainTicket[] = [];
+      const moveToPending: MainTicket[] = [];
+
+      updatedRows.forEach(row => {
+          if (isClosedStatus(row.status)) {
+              stayInMain.push(row);
+          } else {
+              moveToPending.push(row);
+          }
+      });
+
+      // If nothing needs to move, just update Main
+      if (moveToPending.length === 0) {
+          handleUpdateSection('mainTickets', stayInMain);
+          return;
+      }
+
+      // Transform moved items to Pending format
+      const newPendingItems = moveToPending.map(t => ({
+          id: t.id,
+          createdOn: currentReport.date, // Inherit report date
+          item: t.item,
+          ticketNumber: t.ticketNumber,
+          createdBy: t.createdBy,
+          duration: t.duration,
+          assignee: t.assignee,
+          status: t.status, // Preserve status (e.g. 'On Hold')
+          priority: t.priority,
+          team: t.team,
+          ticketAgeHours: t.ticketAgeHours,
+          escalation: t.escalation,
+          remarks: t.remarks
+      } as PendingTicket));
+
+      // Perform Batch Update
+      onUpdateReport(selectedDate, {
+          ...currentReport,
+          mainTickets: stayInMain,
+          pendingTickets: [...currentReport.pendingTickets, ...newPendingItems]
+      });
+  };
+
+  const handlePendingTicketsUpdate = (updatedSubset: PendingTicket[]) => {
+      // 1. Merge the filtered subset updates into the full list
       const updates = new Map(updatedSubset.map(t => [t.id, t]));
-      // Map over the ORIGINAL full list, replacing items that were edited in the filtered view
-      const merged = currentReport.pendingTickets.map(t => updates.get(t.id) || t);
-      handleUpdateSection('pendingTickets', merged);
+      const mergedList = currentReport.pendingTickets.map(t => updates.get(t.id) || t);
+
+      // 2. Check for items that need to move to Main
+      const stayInPending: PendingTicket[] = [];
+      const moveToMain: PendingTicket[] = [];
+
+      mergedList.forEach(row => {
+          if (!isClosedStatus(row.status)) {
+              stayInPending.push(row);
+          } else {
+              moveToMain.push(row);
+          }
+      });
+
+      if (moveToMain.length === 0) {
+          handleUpdateSection('pendingTickets', stayInPending);
+          return;
+      }
+
+      // 3. Transform moved items to Main format
+      const currentMainCount = currentReport.mainTickets.length;
+      const newMainItems = moveToMain.map((t, i) => ({
+          id: t.id,
+          no: (currentMainCount + i + 1).toString(), // Assign new No
+          item: t.item,
+          ticketNumber: t.ticketNumber,
+          createdBy: t.createdBy,
+          duration: t.duration,
+          assignee: t.assignee,
+          status: t.status,
+          priority: t.priority,
+          team: t.team,
+          ticketAgeHours: t.ticketAgeHours,
+          escalation: t.escalation,
+          remarks: t.remarks
+      } as MainTicket));
+
+      // Perform Batch Update
+      onUpdateReport(selectedDate, {
+          ...currentReport,
+          pendingTickets: stayInPending,
+          mainTickets: [...currentReport.mainTickets, ...newMainItems]
+      });
   };
 
   const handleManualSave = () => {
       setSaveStatus('saving');
-      // Trigger a state update to ensure persistence mechanism runs (even if data hasn't changed, this gives visual feedback)
-      // In this architecture, data is auto-saved on change via AppContext useEffect. This button is for user reassurance.
       setTimeout(() => {
           setSaveStatus('saved');
           setTimeout(() => setSaveStatus('idle'), 2000);
@@ -132,7 +238,7 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
           id: newId,
           item,
           ticketNumber: ticketNumber || 'N/A',
-          createdBy: 'System', // Could be dynamic based on logged in user
+          createdBy: 'System', 
           duration: '0',
           assignee: assignee || 'Unassigned',
           status: 'Open',
@@ -146,6 +252,8 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
       let updatedReport = { ...currentReport };
 
       if (ticketType === 'main') {
+          // Note: Even if adding to main, if status is Open, logic might move it later.
+          // But for "Add", we respect user selection initially or let them change status.
           updatedReport.mainTickets = [...updatedReport.mainTickets, {
               ...commonFields,
               no: (updatedReport.mainTickets.length + 1).toString()
@@ -188,7 +296,6 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
       setIsSuggesting(true);
       setSuggestionReason(null);
       
-      // Calculate current load for technicians for context
       const techLoad = technicians.map(name => {
           let count = 0;
           [...currentReport.mainTickets, ...currentReport.pendingTickets].forEach(t => {
@@ -221,7 +328,7 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
           if (result.category) setTeam(result.category);
           if (result.assignee) setAssignee(result.assignee);
           if (result.description) setRemarks(result.description);
-          setWhatsAppInput(''); // Clear input on success
+          setWhatsAppInput(''); 
       } else {
           alert("Could not parse message.");
       }
@@ -234,38 +341,42 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
       handleUpdateSection(section, list.filter(t => t.id !== id));
   };
 
+  const toggleOrientation = () => {
+      setPrintOrientation(printOrientation === 'portrait' ? 'landscape' : 'portrait');
+  };
+
   // --- Render ---
 
   return (
-    <div className="max-w-[1400px] mx-auto p-4 md:p-8 space-y-8 bg-gray-50 dark:bg-black/20 min-h-screen">
+    <div className="max-w-[1400px] mx-auto p-2 md:p-8 space-y-4 md:space-y-8 bg-gray-50 dark:bg-black/20 min-h-screen">
         
         {/* Header Control Bar */}
-        <div className="bg-white dark:bg-neutral-900 p-4 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 flex flex-col md:flex-row justify-between items-center gap-4">
-            <div className="flex items-center gap-4">
-                <div className="bg-blue-600 p-2 rounded-lg text-white">
+        <div className="bg-white dark:bg-neutral-900 p-4 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+            <div className="flex items-center gap-4 w-full lg:w-auto">
+                <div className="bg-blue-600 p-2 rounded-lg text-white shrink-0">
                     <FileText size={24} />
                 </div>
                 <div>
-                    <h2 className="text-xl font-bold text-gray-800 dark:text-white">Daily Service Desk</h2>
+                    <h2 className="text-lg md:text-xl font-bold text-gray-800 dark:text-white">Daily Service Desk</h2>
                     <p className="text-xs text-gray-500 dark:text-gray-400">Manage tickets, collaborations, and projects.</p>
                 </div>
             </div>
             
-            <div className="flex items-center gap-3">
-                <div className="flex items-center bg-gray-100 dark:bg-neutral-800 rounded-lg p-1 border border-gray-200 dark:border-neutral-700">
+            <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-start lg:justify-end">
+                <div className="flex items-center bg-gray-100 dark:bg-neutral-800 rounded-lg p-1 border border-gray-200 dark:border-neutral-700 mr-1">
                     <Calendar size={16} className="ml-2 text-gray-500" />
                     <input 
                         type="date"
                         value={selectedDate}
                         onChange={(e) => setSelectedDate(e.target.value)}
-                        className="bg-transparent border-none text-sm font-bold text-gray-700 dark:text-gray-200 focus:ring-0"
+                        className="bg-transparent border-none text-sm font-bold text-gray-700 dark:text-gray-200 focus:ring-0 w-32"
                     />
                 </div>
 
                 {/* Save Button */}
                 <button 
                     onClick={handleManualSave}
-                    className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold text-sm transition-all shadow-sm ${
+                    className={`flex-1 sm:flex-none flex items-center justify-center gap-2 px-3 py-2 rounded-lg font-bold text-sm transition-all shadow-sm ${
                         saveStatus === 'saved' 
                         ? 'bg-green-100 text-green-700 border border-green-200 dark:bg-green-900/30 dark:text-green-400 dark:border-green-800' 
                         : 'bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:bg-gray-50 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-200'
@@ -280,28 +391,38 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                     ) : (
                         <Save size={16} />
                     )}
-                    {saveStatus === 'saved' ? 'Saved' : 'Save Report'}
+                    <span className="hidden sm:inline">{saveStatus === 'saved' ? 'Saved' : 'Save'}</span>
                 </button>
 
                 <button 
                     onClick={() => setIsMaintenanceModalOpen(true)}
-                    className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
+                    className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm whitespace-nowrap"
                 >
-                    <Plus size={16} /> New Request
+                    <Plus size={16} /> <span className="hidden sm:inline">New Request</span><span className="sm:hidden">New</span>
                 </button>
                 <button 
                     onClick={() => setIsExportModalOpen(true)}
-                    className="flex items-center gap-2 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:bg-gray-50 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-200 px-4 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
+                    className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-white dark:bg-neutral-800 border border-gray-200 dark:border-neutral-700 hover:bg-gray-50 dark:hover:bg-neutral-700 text-gray-700 dark:text-gray-200 px-3 py-2 rounded-lg font-bold text-sm transition-colors shadow-sm"
                 >
-                    <Download size={16} /> Report
+                    <Download size={16} /> <span className="hidden sm:inline">Report</span>
                 </button>
-                <button 
-                    onClick={() => window.print()}
-                    className="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-white transition-colors"
-                    title="Print View"
-                >
-                    <Printer size={20} />
-                </button>
+                
+                <div className="flex bg-gray-100 dark:bg-neutral-800 rounded-lg p-1">
+                    <button 
+                        onClick={toggleOrientation}
+                        className="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-white transition-colors"
+                        title={`Orientation: ${printOrientation} (Click to toggle)`}
+                    >
+                        {printOrientation === 'landscape' ? <RectangleHorizontal size={20} /> : <RectangleVertical size={20} />}
+                    </button>
+                    <button 
+                        onClick={() => window.print()}
+                        className="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-white transition-colors border-l border-gray-200 dark:border-neutral-700"
+                        title="Print View"
+                    >
+                        <Printer size={20} />
+                    </button>
+                </div>
             </div>
         </div>
 
@@ -310,16 +431,16 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
             
             {/* Quick Add Form */}
             <div className="lg:col-span-2 bg-white dark:bg-neutral-900 p-6 rounded-xl shadow-sm border border-gray-200 dark:border-neutral-800">
-                <div className="flex justify-between items-center mb-4">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-4 gap-4">
                     <h3 className="font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
                         <Plus size={18} className="text-blue-500" /> Quick Ticket Entry
                     </h3>
-                    <div className="flex bg-gray-100 dark:bg-neutral-800 rounded-lg p-1">
+                    <div className="flex flex-wrap bg-gray-100 dark:bg-neutral-800 rounded-lg p-1 w-full sm:w-auto">
                         {(['main', 'collab', 'pending', 'project'] as const).map(t => (
                             <button
                                 key={t}
                                 onClick={() => setTicketType(t)}
-                                className={`px-3 py-1 text-xs font-bold uppercase rounded-md transition-all ${ticketType === t ? 'bg-white dark:bg-neutral-700 shadow text-blue-600 dark:text-blue-300' : 'text-gray-500 dark:text-gray-400'}`}
+                                className={`flex-1 sm:flex-none px-3 py-1 text-xs font-bold uppercase rounded-md transition-all ${ticketType === t ? 'bg-white dark:bg-neutral-700 shadow text-blue-600 dark:text-blue-300' : 'text-gray-500 dark:text-gray-400'}`}
                             >
                                 {t}
                             </button>
@@ -363,7 +484,7 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                             <label className="block text-xs font-bold uppercase text-gray-500 dark:text-gray-400 mb-1.5">Priority</label>
                             <select 
@@ -480,10 +601,10 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
         </div>
 
         {/* Tables Section */}
-        <div className="space-y-8 bg-white dark:bg-neutral-900 p-6 rounded-xl border border-gray-200 dark:border-neutral-800 shadow-sm">
+        <div className="space-y-8 bg-white dark:bg-neutral-900 p-6 rounded-xl border border-gray-200 dark:border-neutral-800 shadow-sm overflow-hidden">
             
             {/* Main Tickets */}
-            <TableSection
+            <TableSection<MainTicket>
                 title="Main Tickets"
                 data={currentReport.mainTickets}
                 columns={[
@@ -492,26 +613,40 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                     { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
                     { key: 'createdBy', header: 'Created By', width: 'w-24' },
                     { key: 'duration', header: 'Duration', width: 'w-20' },
-                    { key: 'assignee', header: 'Assigned To', width: 'w-32', options: technicians },
-                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
-                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
+                    { key: 'assignee', header: 'Assignee', width: 'w-32', options: technicians },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28', options: STATUS_OPTIONS, strictSelect: true },
+                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24', options: PRIORITY_OPTIONS, strictSelect: true },
                     { key: 'team', header: 'Team', width: 'w-24' },
-                    { key: 'ticketAgeHours', header: 'Age (Hr)', width: 'w-16' },
+                    { key: 'ticketAgeHours', header: 'Ticket Open Hours', width: 'w-24' },
                     { key: 'escalation', header: 'Escalation', width: 'w-20' },
                     { key: 'remarks', header: 'Remarks', align: 'left' }
                 ]}
-                onUpdate={(d) => handleUpdateSection('mainTickets', d)}
+                onUpdate={(d) => handleMainTicketsUpdate(d)}
                 onAdd={() => {
-                    setTicketType('main');
-                    // Scroll to top or focus input? 
-                    document.documentElement.scrollTo({ top: 0, behavior: 'smooth' });
+                    const newId = generateId();
+                    const newTicket: MainTicket = {
+                        id: newId,
+                        no: (currentReport.mainTickets.length + 1).toString(),
+                        item: '',
+                        ticketNumber: '',
+                        createdBy: '',
+                        duration: '',
+                        assignee: '',
+                        status: 'Open',
+                        priority: 'Medium', // Pre-fill Priority
+                        team: 'Helpdesk',   // Pre-fill Team
+                        ticketAgeHours: '',
+                        escalation: '',
+                        remarks: ''
+                    };
+                    handleMainTicketsUpdate([...currentReport.mainTickets, newTicket]);
                 }}
                 onDelete={(id) => handleDeleteRow('mainTickets', id)}
                 onTicketClick={(tn) => setLookupTicket(tn)}
             />
 
             {/* Collab Tickets */}
-            <TableSection
+            <TableSection<CollabTicket>
                 title="Collab Tickets"
                 data={currentReport.collabTickets}
                 columns={[
@@ -519,14 +654,33 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                     { key: 'item', header: 'Item / Description', align: 'left', width: 'w-64' },
                     { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
                     { key: 'collab', header: 'Collaborator', width: 'w-32' },
-                    { key: 'assignee', header: 'Lead', width: 'w-32', options: technicians },
-                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
-                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
+                    { key: 'assignee', header: 'Assignee', width: 'w-32', options: technicians },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28', options: STATUS_OPTIONS, strictSelect: true },
+                    { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24', options: PRIORITY_OPTIONS, strictSelect: true },
                     { key: 'duration', header: 'Duration', width: 'w-20' },
                     { key: 'remarks', header: 'Remarks', align: 'left' }
                 ]}
                 onUpdate={(d) => handleUpdateSection('collabTickets', d)}
-                onAdd={() => { setTicketType('collab'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                onAdd={() => {
+                    const newId = generateId();
+                    const newTicket: CollabTicket = {
+                        id: newId,
+                        no: (currentReport.collabTickets.length + 1).toString(),
+                        item: '',
+                        ticketNumber: '',
+                        createdBy: '',
+                        duration: '',
+                        collab: '',
+                        assignee: '',
+                        status: 'Open',
+                        priority: 'Medium', // Pre-fill Priority
+                        team: 'Helpdesk',   // Pre-fill Team
+                        ticketAgeHours: '',
+                        escalation: '',
+                        remarks: ''
+                    };
+                    handleUpdateSection('collabTickets', [...currentReport.collabTickets, newTicket]);
+                }}
                 onDelete={(id) => handleDeleteRow('collabTickets', id)}
                 onTicketClick={(tn) => setLookupTicket(tn)}
             />
@@ -535,47 +689,40 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
             <div className="relative">
                 {/* Advanced Filter Toolbar for Pending Tickets */}
                 <div className="bg-gray-50 dark:bg-neutral-800/50 p-3 rounded-lg border border-gray-200 dark:border-neutral-800 mb-6 flex flex-wrap gap-4 items-end">
-                    <div className="flex items-center gap-2 text-xs font-bold text-gray-500 uppercase mr-2 pb-2.5">
+                    <div className="flex items-center gap-2 text-xs font-bold text-gray-500 uppercase mr-2 pb-2.5 w-full sm:w-auto">
                         <Filter size={14} /> Filter View
                     </div>
                     
-                    <div>
+                    <div className="w-full sm:w-auto">
                         <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Status</label>
                         <select 
                             value={pendingFilters.status} 
                             onChange={e => setPendingFilters({...pendingFilters, status: e.target.value})}
-                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-full sm:w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
                         >
                             <option value="">All Status</option>
-                            <option value="Open">Open</option>
-                            <option value="Pending">Pending</option>
-                            <option value="In Progress">In Progress</option>
-                            <option value="Scheduled">Scheduled</option>
-                            <option value="On Hold">On Hold</option>
+                            {PENDING_FILTER_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
                         </select>
                     </div>
 
-                    <div>
+                    <div className="w-full sm:w-auto">
                         <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Priority</label>
                         <select 
                             value={pendingFilters.priority} 
                             onChange={e => setPendingFilters({...pendingFilters, priority: e.target.value})}
-                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-full sm:w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
                         >
                             <option value="">All Priorities</option>
-                            <option value="Low">Low</option>
-                            <option value="Medium">Medium</option>
-                            <option value="High">High</option>
-                            <option value="Critical">Critical</option>
+                            {PRIORITY_OPTIONS.map(p => <option key={p} value={p}>{p}</option>)}
                         </select>
                     </div>
 
-                    <div>
+                    <div className="w-full sm:w-auto">
                         <label className="block text-[10px] uppercase font-bold text-gray-400 mb-1">Assignee</label>
                         <select 
                             value={pendingFilters.assignee} 
                             onChange={e => setPendingFilters({...pendingFilters, assignee: e.target.value})}
-                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
+                            className="bg-white dark:bg-neutral-900 border border-gray-300 dark:border-neutral-700 text-gray-700 dark:text-gray-200 text-xs rounded px-2 py-1.5 w-full sm:w-32 focus:ring-2 focus:ring-indigo-500 outline-none"
                         >
                             <option value="">All Technicians</option>
                             {technicians.map(t => <option key={t} value={t}>{t}</option>)}
@@ -585,18 +732,18 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                     {(pendingFilters.status || pendingFilters.priority || pendingFilters.assignee) && (
                         <button 
                             onClick={() => setPendingFilters({status:'', priority:'', assignee:''})}
-                            className="flex items-center gap-1 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 px-2 py-1.5 rounded transition-colors pb-2"
+                            className="flex items-center gap-1 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 px-2 py-1.5 rounded transition-colors pb-2 w-full sm:w-auto justify-center sm:justify-start"
                         >
                             <X size={12} /> Clear Filters
                         </button>
                     )}
                     
-                    <div className="ml-auto pb-2 text-[10px] text-gray-400 font-medium">
+                    <div className="ml-auto pb-2 text-[10px] text-gray-400 font-medium w-full sm:w-auto text-right">
                         Showing {filteredPendingTickets.length} of {currentReport.pendingTickets.length} records
                     </div>
                 </div>
 
-                <TableSection
+                <TableSection<PendingTicket>
                     title="Pending Tickets"
                     data={filteredPendingTickets}
                     columns={[
@@ -604,20 +751,38 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                         { key: 'item', header: 'Item / Description', align: 'left', width: 'w-64' },
                         { key: 'ticketNumber', header: 'Ticket No', width: 'w-24' },
                         { key: 'assignee', header: 'Assigned To', width: 'w-32', options: technicians },
-                        { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
-                        { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24' },
-                        { key: 'ticketAgeHours', header: 'Age (Hr)', width: 'w-16' },
+                        { key: 'status', header: 'Status', isStatus: true, width: 'w-28', options: STATUS_OPTIONS, strictSelect: true },
+                        { key: 'priority', header: 'Priority', isStatus: true, width: 'w-24', options: PRIORITY_OPTIONS, strictSelect: true },
+                        { key: 'ticketAgeHours', header: 'Ticket Open Hours', width: 'w-24' },
                         { key: 'remarks', header: 'Remarks', align: 'left' }
                     ]}
-                    onUpdate={(d) => handlePendingUpdate(d as PendingTicket[])}
-                    onAdd={() => { setTicketType('pending'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    onUpdate={(d) => handlePendingTicketsUpdate(d as PendingTicket[])}
+                    onAdd={() => {
+                        const newId = generateId();
+                        const newTicket: PendingTicket = {
+                            id: newId,
+                            createdOn: currentReport.date,
+                            item: '',
+                            ticketNumber: '',
+                            createdBy: '',
+                            duration: '',
+                            assignee: '',
+                            status: 'Pending',
+                            priority: 'Medium', // Pre-fill Priority
+                            team: 'Helpdesk',   // Pre-fill Team
+                            ticketAgeHours: '',
+                            escalation: '',
+                            remarks: ''
+                        };
+                        handleUpdateSection('pendingTickets', [...currentReport.pendingTickets, newTicket]);
+                    }}
                     onDelete={(id) => handleDeleteRow('pendingTickets', id)}
                     onTicketClick={(tn) => setLookupTicket(tn)}
                 />
             </div>
 
             {/* Upcoming Projects */}
-            <TableSection
+            <TableSection<UpcomingProject>
                 title="Upcoming Projects"
                 data={currentReport.upcomingProjects}
                 columns={[
@@ -625,12 +790,30 @@ const ServiceDeskView: React.FC<ServiceDeskViewProps> = ({ reports, currentDate:
                     { key: 'item', header: 'Project Name', align: 'left', width: 'w-64' },
                     { key: 'ticketNumber', header: 'Ref No', width: 'w-24' },
                     { key: 'assignee', header: 'Lead', width: 'w-32', options: technicians },
-                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28' },
+                    { key: 'status', header: 'Status', isStatus: true, width: 'w-28', options: STATUS_OPTIONS, strictSelect: true },
                     { key: 'deadline', header: 'Deadline', width: 'w-24' },
                     { key: 'remarks', header: 'Remarks', align: 'left' }
                 ]}
                 onUpdate={(d) => handleUpdateSection('upcomingProjects', d)}
-                onAdd={() => { setTicketType('project'); document.documentElement.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                onAdd={() => {
+                    const newId = generateId();
+                    const newTicket: UpcomingProject = {
+                        id: newId,
+                        date: currentReport.date,
+                        item: '',
+                        ticketNumber: '',
+                        duration: '',
+                        assignee: '',
+                        status: 'Open',
+                        team: 'Helpdesk', // Pre-fill Team
+                        ticketAgeHours: '',
+                        escalation: '',
+                        deadline: '',
+                        dueDate: '',
+                        remarks: ''
+                    };
+                    handleUpdateSection('upcomingProjects', [...currentReport.upcomingProjects, newTicket]);
+                }}
                 onDelete={(id) => handleDeleteRow('upcomingProjects', id)}
             />
         </div>

@@ -6,7 +6,7 @@ import { decryptData, encryptData } from '../utils/security';
 // These keys should be entered in the Settings menu by the user
 // or loaded from environment variables if building for specific internal use.
 const getSupabaseConfig = async () => {
-  const storedUrl = localStorage.getItem('supabase_url');
+  const storedUrl = localStorage.getItem('supabase_url') || 'https://uqqtffachnhwsazopjed.supabase.co';
   const storedKey = localStorage.getItem('supabase_key');
   
   if (storedUrl && storedKey) {

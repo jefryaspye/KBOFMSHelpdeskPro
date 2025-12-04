@@ -1,4 +1,5 @@
 
+
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
 
@@ -7,8 +8,10 @@ function createWindow() {
     width: 1280,
     height: 800,
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false, // Simplified for this standalone app
+      preload: path.join(__dirname, 'preload.js'), // Recommended for contextIsolation
+      nodeIntegration: false, // Set to false when contextIsolation is true
+      contextIsolation: true, // Enable context isolation for security
+      sandbox: true, // Enable sandbox for renderer process
     },
     icon: path.join(__dirname, 'icon.ico') // Optional: looks for icon if present
   });

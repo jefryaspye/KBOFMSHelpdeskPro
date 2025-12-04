@@ -117,3 +117,40 @@ export interface ComplianceAuditResult {
   hazards: string[];
   actions: ComplianceActionItem[];
 }
+
+// --- New SIEM Types ---
+export type SiemSeverity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Info';
+
+export interface SiemLog {
+  id: string;
+  timestamp: Date;
+  severity: SiemSeverity;
+  sourceIp: string;
+  eventType: string;
+  description: string;
+}
+
+
+// --- New PMP Types ---
+export type PmpFrequency = 'Daily' | 'Weekly' | 'Monthly' | 'Quarterly' | 'Annually';
+export type PmpStatus = 'Scheduled' | 'In Progress' | 'Completed' | 'Overdue';
+
+export interface PmpTask {
+  id: string;
+  taskName: string;
+  assetId: string;
+  frequency: PmpFrequency;
+  nextDueDate: string; // YYYY-MM-DD
+  assignedTo: string;
+  status: PmpStatus;
+  notes: string;
+  lastCompleted?: string; // YYYY-MM-DD
+}
+
+// --- New Work Order Types ---
+export interface WorkOrderLineItem {
+  id: string;
+  description: string;
+  quantity: number;
+  unitPrice: number;
+}
